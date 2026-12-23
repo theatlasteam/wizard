@@ -1,0 +1,17 @@
+[package]
+name = "wizard-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "wizard"
+path = "src/main.rs"
+
+[dependencies]
+rune.workspace = true
+rune-kit.workspace = true
+rune-theme-opencode.workspace = true
+wizard-fw = { path = "../wizard-fw" }
+wizard-emu = { path = "../wizard-emu" }
+serde.workspace = true
