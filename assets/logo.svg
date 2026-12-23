@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-label="WIZard — Wizard Hat x Samsung Galaxy Oval x TouchWiz Water Ripple">
+  <!-- Flat TouchWiz Nature UX Blue (#187EC2) on transparent background -->
+  <g fill="none" stroke="#187EC2" stroke-linecap="round" stroke-linejoin="round">
+    <!-- Tilted Samsung Galaxy Oval forming the Wizard Hat brim -->
+    <ellipse cx="128" cy="176" rx="96" ry="30" transform="rotate(-10 128 176)" stroke-width="11"/>
+
+    <!-- Subtle inner TouchWiz water-ripple echo arc beneath the brim -->
+    <path d="M 62 204 C 98 220 158 214 198 194" stroke-width="8" opacity="0.55"/>
+
+    <!-- Wizard Hat cone rising cleanly from the Galaxy oval brim -->
+    <path d="M 76 164 C 88 122 106 76 122 38 C 126 30 136 30 142 40 C 154 62 162 56 176 48 C 166 78 166 122 180 156" stroke-width="11"/>
+
+    <!-- Hat band curving along the Galaxy tilt -->
+    <path d="M 84 146 C 114 156 146 152 174 139" stroke-width="10"/>
+  </g>
+
+  <!-- TouchWiz water-droplet / magic star at the wizard hat tip -->
+  <path d="M 186 24 C 186 24 202 44 202 54 C 202 63 195 70 186 70 C 177 70 170 63 170 54 C 170 44 186 24 186 24 Z" fill="#187EC2"/>
+  <!-- Small sparkle dot inside the hat -->
+  <circle cx="126" cy="108" r="8" fill="#187EC2"/>
+</svg>
