@@ -1,0 +1,10 @@
+[package]
+name = "wizard-emu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+wizard-fw = { path = "../wizard-fw" }
+serde.workspace = true
+thiserror.workspace = true
