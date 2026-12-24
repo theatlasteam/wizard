@@ -241,8 +241,10 @@ fn inspect_zip_file(
 ) -> Result<(Option<String>, Md5Status, Vec<PartitionInfo>), FirmwareError> {
     let mut zip = ZipArchive::new(file)?;
 
-    // Locate the largest nested `.tar.md5` or `.tar` entry (skipping macOS metadata).
-    let mut chosen: Option<(usize, String, u64, bool)> = None;
+    // Locate the best nested `.tar.md5` or `.tar` entry (skipping macOS metadata).
+    // Prefer SamFW `AP_*.tar.md5` or legacy `*_HOME.tar.md5` archives over BL/CP/CSC,
+    // breaking ties by largest uncompressed size.
+    let mut chosen: Option<(usize, String, u64, bool, bool)> = None;
     for i in 0..zip.len() {
         let entry = zip.by_index(i)?;
         if entry.is_dir() {
@@ -259,16 +261,19 @@ fn inspect_zip_file(
             continue;
         }
         let size = entry.size();
+        let preferred = is_preferred_ap_archive(&name);
         let replace = match &chosen {
             None => true,
-            Some((_, _, prev_size, _)) => size > *prev_size,
+            Some((_, _, prev_size, _, prev_preferred)) => {
+                (preferred, size) > (*prev_preferred, *prev_size)
+            }
         };
         if replace {
-            chosen = Some((i, name, size, is_tar_md5));
+            chosen = Some((i, name, size, is_tar_md5, preferred));
         }
     }
 
-    let Some((index, entry_name, entry_size, is_tar_md5)) = chosen else {
+    let Some((index, entry_name, entry_size, is_tar_md5, _)) = chosen else {
         return Err(FirmwareError::NoFirmwareArchive(
             "zip contains no nested .tar or .tar.md5 archive".to_string(),
         ));
@@ -306,6 +311,20 @@ fn inspect_zip_file(
         let partitions = inspect_tar_stream(&mut entry, None, extract)?;
         Ok((Some(entry_name), Md5Status::NotPresent, partitions))
     }
+}
+
+/// Returns `true` for SamFW `AP_*` or legacy Samsung `*_HOME` archives
+/// containing the system partition (excluding `HOME_CSC_*` packages).
+fn is_preferred_ap_archive(name: &str) -> bool {
+    let base_upper = name
+        .rsplit('/')
+        .next()
+        .unwrap_or(name)
+        .to_ascii_uppercase();
+    if base_upper.starts_with("HOME_CSC_") {
+        return false;
+    }
+    base_upper.starts_with("AP_") || base_upper.contains("_HOME")
 }
 
 /// Streams a `.tar.md5` directly out of a zip entry while simultaneously

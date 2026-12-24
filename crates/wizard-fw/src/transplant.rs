@@ -166,10 +166,10 @@ struct CacheMeta {
 }
 
 /// RAII guard that removes a temporary working directory on drop.
-struct TempWorkDir(PathBuf);
+pub(crate) struct TempWorkDir(PathBuf);
 
 impl TempWorkDir {
-    fn create(path: PathBuf) -> Result<Self, FirmwareError> {
+    pub(crate) fn create(path: PathBuf) -> Result<Self, FirmwareError> {
         if path.exists() {
             fs::remove_dir_all(&path)?;
         }
@@ -177,7 +177,7 @@ impl TempWorkDir {
         Ok(Self(path))
     }
 
-    fn path(&self) -> &Path {
+    pub(crate) fn path(&self) -> &Path {
         &self.0
     }
 }
@@ -296,7 +296,7 @@ pub fn patch_build_prop(original: &str, lcd_density: u32, use_software_egl: bool
     out
 }
 
-fn default_wizard_cache_root() -> PathBuf {
+pub(crate) fn default_wizard_cache_root() -> PathBuf {
     #[cfg(target_os = "windows")]
     {
         if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
@@ -422,8 +422,12 @@ pub fn prepare_touchwiz_rom(config: &TransplantConfig) -> Result<TransplantedRom
     let sysroot_dir = work.path().join("sysroot");
     fs::create_dir_all(&sysroot_dir)?;
 
-    // 1. Extract system.img from the Samsung Odin archive.
-    let extracted = extract_firmware(&config.firmware_path, &extract_dir, Some(&["system.img"]))?;
+    // 1. Extract system.img (or factoryfs.rfs / system.rfs) from the Samsung Odin archive.
+    let extracted = extract_firmware(
+        &config.firmware_path,
+        &extract_dir,
+        Some(&["system.img", "factoryfs.rfs", "system.rfs"]),
+    )?;
     let system_src = extracted
         .extracted_files
         .iter()
@@ -770,7 +774,7 @@ fn set_mode(_path: &Path, _mode: u32) -> Result<(), FirmwareError> {
     Ok(())
 }
 
-fn create_ext4_image(
+pub(crate) fn create_ext4_image(
     img_path: &Path,
     size_mb: u32,
     source_dir: Option<&Path>,
@@ -807,7 +811,7 @@ fn create_ext4_image(
     Ok(())
 }
 
-fn read_prop_value(props: &str, key: &str) -> Option<String> {
+pub(crate) fn read_prop_value(props: &str, key: &str) -> Option<String> {
     for line in props.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {

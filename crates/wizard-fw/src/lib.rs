@@ -6,13 +6,19 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub mod aosp_base;
 pub mod bootimg;
 pub mod extract;
 pub mod odin;
 pub mod pit;
 pub mod sparse;
 pub mod transplant;
+pub mod universal;
 
+pub use aosp_base::{
+    AospBaseSpec, aosp_base_for_api, default_api_base_dir, ensure_aosp_base,
+    find_cached_api_base_dir,
+};
 pub use bootimg::BootImgHeader;
 pub use extract::{
     ExtractedFirmware, ExtractedPartition, UnpackedBootImg, UnsparseStats,
@@ -26,6 +32,7 @@ pub use transplant::{
     RFS_SYMLINK_MAGIC, TransplantConfig, TransplantedRom, decode_rfs_symlink,
     default_api10_base_dir, default_rom_cache_dir, patch_build_prop, prepare_touchwiz_rom,
 };
+pub use universal::{UniversalTransplantConfig, prepare_any_touchwiz_firmware};
 
 /// Returns the crate version.
 pub fn version() -> &'static str {
@@ -145,4 +152,13 @@ pub struct FirmwarePackage {
     pub md5_status: Md5Status,
     pub partitions: Vec<PartitionInfo>,
     pub total_unpacked_bytes: u64,
+}
+
+impl FirmwarePackage {
+    /// Returns `true` if any partition in this package is classified as [`PartitionKind::System`].
+    pub fn has_bootable_system_partition(&self) -> bool {
+        self.partitions
+            .iter()
+            .any(|p| p.kind == PartitionKind::System)
+    }
 }

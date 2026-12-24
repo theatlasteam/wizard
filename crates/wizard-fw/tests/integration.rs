@@ -196,6 +196,9 @@ fn classifies_common_samsung_partitions() {
     assert_eq!(classify_partition("recovery.img"), PartitionKind::Recovery);
     assert_eq!(classify_partition("system.img"), PartitionKind::System);
     assert_eq!(classify_partition("system.img.ext4"), PartitionKind::System);
+    assert_eq!(classify_partition("factoryfs.rfs"), PartitionKind::System);
+    assert_eq!(classify_partition("factoryfs.img"), PartitionKind::System);
+    assert_eq!(classify_partition("system.rfs"), PartitionKind::System);
     assert_eq!(classify_partition("cache.img"), PartitionKind::Cache);
     assert_eq!(classify_partition("csc.rfs"), PartitionKind::Cache);
     assert_eq!(classify_partition("modem.bin"), PartitionKind::Modem);
