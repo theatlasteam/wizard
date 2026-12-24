@@ -1,4 +1,4 @@
-use rune::{Color, Cursor, Drag, El, ImageFilter, Phase, TextStyle, col, el, row, text};
+use rune::{Color, Cursor, Drag, El, ImageFilter, Phase, ScrollSpec, TextStyle, col, el, row, text};
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonSkin, ButtonVariant, ControlSize, Divider, Kit, ListRow,
     SegmentedControl, SegmentedMetrics,
@@ -353,7 +353,11 @@ fn inspector_panel(s: &State, k: &Kit, preset: &DevicePreset) -> El {
                         .single_line(),
                 ),
         )
-        .child(rom_rows);
+        .child(
+            rom_rows
+                .max_h(196.0)
+                .scroll(ScrollSpec { stick_bottom: false }),
+        );
 
     // 2. DEVICE PRESET (compact 2x3 grid + 1-line hardware spec summary)
     let mut row1 = row().w_full().gap(6.0);
@@ -406,8 +410,17 @@ fn inspector_panel(s: &State, k: &Kit, preset: &DevicePreset) -> El {
     let session_section = if s.is_showing_live() {
         let is_android = s.is_showing_android();
         let (w, h) = s.live_dims;
+        let api_level = s
+            .current_rom()
+            .filter(|r| r.model_code.eq_ignore_ascii_case(&preset.model))
+            .map(|r| r.api_level())
+            .unwrap_or_else(|| if preset.model == "GT-S5360" { 10 } else { 16 });
         let stream_headline = if is_android {
-            format!("Live ADB Stream • {w}×{h} • Touch Ready")
+            if api_level >= 16 {
+                format!("Console GPU Stream • {w}×{h} • Touch Ready")
+            } else {
+                format!("ADB Framebuffer • {w}×{h} • Touch Ready")
+            }
         } else {
             format!("VirtIO-GPU {w}×{h} • Touch Active")
         };

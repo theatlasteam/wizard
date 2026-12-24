@@ -13,6 +13,7 @@ fn main() {
     rune::run(AppSpec::<State> {
         scenes: &[
             ("emulator", State::scene_emulator),
+            ("gingerbread", State::scene_gingerbread),
             ("odin", State::scene_odin),
             ("live_emulator", State::scene_emulator),
             ("inspector", State::scene_inspector),

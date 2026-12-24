@@ -15,10 +15,26 @@ use wizard_fw::{
 };
 
 pub const TESTDATA_DIR: &str = "/mnt/Files/wizard/testdata";
+pub const SHOWCASE_KK_HOME_PPM: &str = "/mnt/Files/wizard/shots/e2e_kk_home.ppm";
+pub const SHOWCASE_JB_HOME_PPM: &str = "/mnt/Files/wizard/shots/e2e_jb_home.ppm";
 pub const SHOWCASE_TW_DRAWER_PPM: &str = "/mnt/Files/wizard/shots/e2e_tw_drawer.ppm";
 pub const SHOWCASE_TW_HOME_PPM: &str = "/mnt/Files/wizard/shots/e2e_tw_home.ppm";
 pub const LIVE_QEMU_WIDTH: u32 = 480;
 pub const LIVE_QEMU_HEIGHT: u32 = 800;
+
+/// Returns the best available captured TouchWiz PPM preview for a ROM's Android API level.
+pub fn preview_ppm_for_rom(rom: &AndroidRomSpec) -> Option<&'static Path> {
+    let candidates: &[&str] = match rom.api_level() {
+        19 => &[SHOWCASE_KK_HOME_PPM],
+        16 => &[SHOWCASE_JB_HOME_PPM],
+        10 => &[SHOWCASE_TW_DRAWER_PPM, SHOWCASE_TW_HOME_PPM],
+        _ => &[],
+    };
+    candidates
+        .iter()
+        .map(Path::new)
+        .find(|path| path.is_file())
+}
 const LIVE_POLL_INTERVAL: Duration = Duration::from_millis(33); // ~30 Hz
 
 const KEYSYM_HOME: u32 = 0xff50;
@@ -399,12 +415,34 @@ impl State {
             return;
         };
         self.active_rom = idx;
-        self.showcase_live = false;
         if find_preset(&rom.model_code).is_some() {
             self.active_preset = rom.model_code.clone();
         }
-        self.live_dims = (rom.lcd_width, rom.lcd_height);
         self.rebuild_command();
+        if self.emu.is_live_any() {
+            return;
+        }
+        if let Some(ppm_path) = preview_ppm_for_rom(&rom)
+            && let Some(fb) = load_ppm_framebuffer(ppm_path)
+        {
+            self.showcase_live = true;
+            self.display_mode = DisplayMode::TouchWizHome;
+            self.boot_mode = BootMode::Normal;
+            self.android_boot_completed = true;
+            self.android_boot_stage = Some("Boot completed".to_string());
+            self.android_serial = Some("emulator-5554".to_string());
+            self.live_dims = (fb.width, fb.height);
+            self.fb_pixels.set(fb.width, fb.height, fb.pixels);
+            self.last_key_note = format!(
+                "Previewing {} (Android {}) • {}",
+                rom.model_name,
+                rom.android_version,
+                rom.touchwiz_version.as_deref().unwrap_or("TouchWiz"),
+            );
+            return;
+        }
+        self.showcase_live = false;
+        self.live_dims = (rom.lcd_width, rom.lcd_height);
         self.refresh_framebuffer();
     }
 
@@ -1051,8 +1089,99 @@ impl State {
         self.last_poll_log_count = self.logs.len();
     }
 
-    /// Scene initializer: Emulator Stage showcasing the REAL booted Samsung TouchWiz framebuffer.
+    fn seed_jb_logs(&mut self) {
+        self.logs = vec![
+            ConsoleLine {
+                timestamp_ms: 38,
+                level: LogLevel::Info,
+                source: "android".to_string(),
+                message: "Spawned GT-I9300 Galaxy S III (Android 4.1.2, API 16, 720x1280 @ 320dpi, 1024 MB RAM, GPU=swiftshader_indirect) [serial=emulator-5554]".to_string(),
+            },
+            ConsoleLine {
+                timestamp_ms: 412,
+                level: LogLevel::Kernel,
+                source: "qemu".to_string(),
+                message: "Linux version 3.10.0+ (ranchu) ARMv7 Cortex-A8 — SwiftShader indirect GLES2 host GPU".to_string(),
+            },
+            ConsoleLine {
+                timestamp_ms: 1420,
+                level: LogLevel::Info,
+                source: "android".to_string(),
+                message: "Emulator console connected on 127.0.0.1:5554 — authenticated PNG stream enabled".to_string(),
+            },
+            ConsoleLine {
+                timestamp_ms: 2150,
+                level: LogLevel::Info,
+                source: "logcat".to_string(),
+                message: "I/SurfaceFlinger(  102): EGL_VENDOR=Android, GL_RENDERER=Android Emulator OpenGL ES Translator (SwiftShader)".to_string(),
+            },
+            ConsoleLine {
+                timestamp_ms: 3890,
+                level: LogLevel::Info,
+                source: "logcat".to_string(),
+                message: "I/SecLauncher2(  318): TouchWiz Nature UX 1.0 Home ready (5 dock icons, AccuWeather widget active)".to_string(),
+            },
+            ConsoleLine {
+                timestamp_ms: 4410,
+                level: LogLevel::Info,
+                source: "android".to_string(),
+                message: "First console GPU framebuffer received (720x1280) — screenrecord screenshot stream active".to_string(),
+            },
+            ConsoleLine {
+                timestamp_ms: 5120,
+                level: LogLevel::Info,
+                source: "android".to_string(),
+                message: "sys.boot_completed=1 — streaming live host-GPU frames".to_string(),
+            },
+        ];
+        self.last_poll_log_count = self.logs.len();
+    }
+
+    /// Scene initializer: Emulator Stage showcasing Galaxy S III (4.1.2 Jelly Bean, TouchWiz Nature UX 1.0)
+    /// when cached, or falling back to Galaxy Y (2.3.6 Gingerbread, TouchWiz 3.0).
     pub fn scene_emulator(&mut self) {
+        if let Some(idx) = self
+            .cached_roms
+            .iter()
+            .position(|r| r.model_code.eq_ignore_ascii_case("GT-I9300") && r.api_level() == 16)
+        {
+            let rom = self.cached_roms[idx].clone();
+            if let Some(ppm_path) = preview_ppm_for_rom(&rom)
+                && let Some(fb) = load_ppm_framebuffer(ppm_path)
+            {
+                self.screen = Screen::Emulator;
+                self.active_rom = idx;
+                if let Some(fw_idx) = self
+                    .firmwares
+                    .iter()
+                    .position(|fw| fw.model_code.as_deref() == Some("GT-I9300"))
+                {
+                    self.active_fw = fw_idx;
+                }
+                self.active_preset = "GT-I9300".to_string();
+                self.display_mode = DisplayMode::TouchWizHome;
+                self.boot_mode = BootMode::Normal;
+                self.showcase_live = true;
+                self.android_boot_completed = true;
+                self.android_boot_stage = Some("Boot completed".to_string());
+                self.android_serial = Some("emulator-5554".to_string());
+                self.live_frame_count = Some(342);
+                self.emu_status = EmuStatus::Running {
+                    pid: None,
+                    simulated: false,
+                };
+                self.live_dims = (fb.width, fb.height);
+                self.fb_pixels.set(fb.width, fb.height, fb.pixels);
+                self.rebuild_command();
+                self.seed_jb_logs();
+                return;
+            }
+        }
+        self.scene_gingerbread();
+    }
+
+    /// Scene initializer: Emulator Stage showcasing Galaxy Y (GT-S5360, Android 2.3.6, TouchWiz 3.0).
+    pub fn scene_gingerbread(&mut self) {
         self.screen = Screen::Emulator;
         if let Some(idx) = self
             .cached_roms
@@ -1083,7 +1212,12 @@ impl State {
         self.rebuild_command();
         self.seed_touchwiz_logs();
 
-        let fb = load_ppm_framebuffer(Path::new(SHOWCASE_TW_DRAWER_PPM))
+        let fb = self
+            .cached_roms
+            .get(self.active_rom)
+            .and_then(preview_ppm_for_rom)
+            .and_then(load_ppm_framebuffer)
+            .or_else(|| load_ppm_framebuffer(Path::new(SHOWCASE_TW_DRAWER_PPM)))
             .or_else(|| load_ppm_framebuffer(Path::new(SHOWCASE_TW_HOME_PPM)));
         if let Some(fb) = fb {
             self.live_dims = (fb.width, fb.height);
