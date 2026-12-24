@@ -154,17 +154,16 @@ fn phone_stage(s: &State, k: &Kit, preset: &DevicePreset) -> El {
         })
         .pixels(&s.fb_pixels)
         .image_filter(filter)
+        .touch_drags_at_once()
         .on_drag(move |s: &mut State, d: &mut Drag, tx| {
             let w = if d.w > 0.0 { d.w } else { screen_w };
             let h = if d.h > 0.0 { d.h } else { screen_h };
             let nx = (d.x / w).clamp(0.0, 1.0);
             let ny = (d.y / h).clamp(0.0, 1.0);
+            tx.instant();
             match d.phase {
                 Phase::Down => s.touch_screen(nx, ny, true),
-                Phase::Move => {
-                    s.touch_screen(nx, ny, true);
-                    tx.instant();
-                }
+                Phase::Move => s.touch_screen(nx, ny, true),
                 Phase::Up => s.touch_screen(nx, ny, false),
             }
         });
@@ -397,7 +396,7 @@ fn inspector_panel(s: &State, k: &Kit, preset: &DevicePreset) -> El {
     //    When in Odin / Preset Preview mode: symmetrical 2×3 HARDWARE PRESET chip grid with
     //    exact horizontal text alignment + single-line non-wrapping spec line.
     let hardware_section = if let Some(rom) = active_rom {
-        hardware_profile_section(k, rom, preset)
+        hardware_profile_section(s, k, rom, preset)
     } else {
         hardware_preset_section(s, k, preset)
     };
@@ -410,15 +409,27 @@ fn inspector_panel(s: &State, k: &Kit, preset: &DevicePreset) -> El {
             .map(|r| r.api_level())
             .unwrap_or_else(|| if preset.model == "GT-S5360" { 10 } else { 16 });
         let stream_headline = if is_android {
-            if api_level >= 16 {
-                "Console GPU Stream • Touch Ready"
+            let transport_label = match s.live_transport {
+                Some(wizard_emu::FrameTransport::GrpcRgba) => "gRPC RGBA8 Stream",
+                Some(wizard_emu::FrameTransport::ConsolePng) => "Console GPU Stream",
+                Some(wizard_emu::FrameTransport::AdbFramebuffer) => "ADB Framebuffer",
+                Some(wizard_emu::FrameTransport::Connecting) | None => {
+                    if api_level >= 16 {
+                        "gRPC RGBA8 Stream"
+                    } else {
+                        "ADB Framebuffer"
+                    }
+                }
+            };
+            if s.emu.is_android_touchwiz() && s.live_fps >= 0.5 {
+                format!("{transport_label} • {:.0} fps", s.live_fps)
             } else {
-                "ADB Framebuffer • Touch Ready"
+                format!("{transport_label} • Touch Ready")
             }
         } else if is_live {
-            "VirtIO-GPU Stream • Touch Active"
+            "VirtIO-GPU Stream • Touch Active".to_string()
         } else {
-            "Idle • Ready to Boot"
+            "Idle • Ready to Boot".to_string()
         };
         let (badge_label, badge_variant, dot_color) = if is_live {
             ("LIVE", BadgeVariant::Success, k.c.success.fg)
@@ -451,9 +462,9 @@ fn inspector_panel(s: &State, k: &Kit, preset: &DevicePreset) -> El {
             .unwrap_or_else(|| "0".to_string());
         let input_val = if is_android {
             if api_level >= 16 {
-                "Console TCP • 0.05 ms"
+                "gRPC + TCP worker (async)"
             } else {
-                "ADB shell • ~12 ms"
+                "TCP worker (async)"
             }
         } else if is_live {
             "VirtIO input • 0.4 ms"
@@ -461,9 +472,18 @@ fn inspector_panel(s: &State, k: &Kit, preset: &DevicePreset) -> El {
             "Idle"
         };
         let gpu_val = if api_level >= 16 {
-            "SwiftShader GLES 2.0"
+            let mode = s
+                .emu
+                .android_gpu_mode()
+                .or_else(|| active_rom.map(wizard_emu::effective_gpu_mode))
+                .unwrap_or_else(|| "swiftshader_indirect".to_string());
+            match mode.as_str() {
+                "host" => "Host GPU (GLES 3.0)".to_string(),
+                "swiftshader_indirect" => "SwiftShader GLES 2.0".to_string(),
+                other => other.to_string(),
+            }
         } else {
-            "PixelFlinger / RGB565"
+            "PixelFlinger / RGB565".to_string()
         };
 
         col()
@@ -500,7 +520,7 @@ fn inspector_panel(s: &State, k: &Kit, preset: &DevicePreset) -> El {
                     .child(telemetry_row(k, "Serial", serial_val))
                     .child(telemetry_row(k, "Frames", frames_val))
                     .child(telemetry_row(k, "Input", input_val.to_string()))
-                    .child(telemetry_row(k, "GPU", gpu_val.to_string())),
+                    .child(telemetry_row(k, "GPU", gpu_val)),
             )
     } else {
         let mode_idx = match s.display_mode {
@@ -569,8 +589,8 @@ fn inspector_panel(s: &State, k: &Kit, preset: &DevicePreset) -> El {
     // 4. Compact authentic RUNTIME COMMAND invocation block.
     let cmd_section = runtime_command_section(s, k, active_rom, preset);
 
-    // 5. Symmetrical 2×3 tactile HARDWARE KEYS dock on all 4 emulator views.
-    let keys_section = hardware_keys_section(k);
+    // 5. Symmetrical 3×3 tactile HARDWARE & TELEPHONY dock on all 4 emulator views.
+    let keys_section = hardware_keys_section(s, k);
 
     col()
         .key("emulator-inspector")
@@ -589,19 +609,23 @@ fn inspector_panel(s: &State, k: &Kit, preset: &DevicePreset) -> El {
         .child(keys_section)
 }
 
-fn hardware_profile_section(k: &Kit, rom: &AndroidRomSpec, preset: &DevicePreset) -> El {
+fn hardware_profile_section(s: &State, k: &Kit, rom: &AndroidRomSpec, preset: &DevicePreset) -> El {
+    let eff_gpu = s
+        .emu
+        .android_gpu_mode()
+        .unwrap_or_else(|| wizard_emu::effective_gpu_mode(rom));
+    let gles_api = match eff_gpu.as_str() {
+        "host" => "GLES 3.0 / Host GPU",
+        "swiftshader_indirect" => "GLES 2.0 / SwiftShader",
+        _ => "GLES 2.0 / Custom",
+    };
     let (chipset, mem_mb, interface, display_api) = match rom.model_code.as_str() {
-        "SM-G355H" => (
-            "Spreadtrum SC8830",
-            rom.ram_mb,
-            "TouchWiz Essence",
-            "GLES 2.0 / SwiftShader",
-        ),
+        "SM-G355H" => ("Spreadtrum SC8830", rom.ram_mb, "TouchWiz Essence", gles_api),
         "GT-I9300" => (
             "Exynos 4412 Quad",
             rom.ram_mb,
             "TouchWiz Nature UX 1.0",
-            "GLES 2.0 / SwiftShader",
+            gles_api,
         ),
         "GT-S5360" => (
             "Broadcom BCM21553",
@@ -616,7 +640,7 @@ fn hardware_profile_section(k: &Kit, rom: &AndroidRomSpec, preset: &DevicePreset
                 .and_then(|v| v.split(" (").next())
                 .unwrap_or("TouchWiz");
             let api = if rom.api_level() >= 16 {
-                "GLES 2.0 / SwiftShader"
+                gles_api
             } else {
                 "PixelFlinger / RGB565"
             };
@@ -713,6 +737,21 @@ fn runtime_command_section(
 ) -> El {
     let (engine_tag, cmd_text) = if let Some(rom) = active_rom {
         let slug = rom.model_code.to_ascii_lowercase();
+        let active_args = s
+            .emu
+            .is_android_touchwiz()
+            .then(|| s.emu.active_command())
+            .flatten();
+        let arg_val = |flag: &str| -> Option<String> {
+            let spec = active_args.as_ref()?;
+            spec.args
+                .windows(2)
+                .find(|w| w[0] == flag)
+                .map(|w| w[1].clone())
+        };
+        let gpu_flag = arg_val("-gpu").unwrap_or_else(|| wizard_emu::effective_gpu_mode(rom));
+        let grpc_flag = arg_val("-grpc").unwrap_or_else(|| "8554".to_string());
+        let ports_flag = arg_val("-ports").unwrap_or_else(|| "5554,5555".to_string());
         let extra = if rom.api_level() >= 19 {
             "-selinux permissive"
         } else {
@@ -721,8 +760,7 @@ fn runtime_command_section(
         (
             "ranchu",
             format!(
-                "qemu-system-armel -avd wizard-{slug}\n-ranchu -gpu {}\n-ports 5554,5555 {extra}",
-                rom.gpu_mode
+                "qemu-system-armel -avd wizard-{slug}\n-ranchu -gpu {gpu_flag} -grpc {grpc_flag}\n-ports {ports_flag} {extra}"
             ),
         )
     } else {
@@ -785,7 +823,7 @@ fn runtime_command_section(
         )
 }
 
-fn hardware_keys_section(k: &Kit) -> El {
+fn hardware_keys_section(s: &State, k: &Kit) -> El {
     let build_key_btn = |label: &'static str, code: &'static str| -> El {
         let key_code = code.to_string();
         let text_label = label.to_string();
@@ -808,6 +846,47 @@ fn hardware_keys_section(k: &Kit) -> El {
             .radius(k.radius.md)
     };
 
+    let build_telephony_btn = |label: &'static str,
+                               key_id: &'static str,
+                               active: bool,
+                               on_press: fn(&mut State)|
+     -> El {
+        let text_label = label.to_string();
+        let btn = if active {
+            let skin = ButtonSkin::for_variant(k, ButtonVariant::Neutral)
+                .fill(k.c.layer_03)
+                .ring(Some((1.0, SAMSUNG_ACCENT)))
+                .ink(k.c.text_base);
+            Button::new(label)
+                .variant(ButtonVariant::Neutral)
+                .skin(skin)
+                .control_size(ControlSize::Large)
+                .label_with(move |_font, ink| {
+                    text(text_label)
+                        .font(TextStyle::new(11.0, 600.0))
+                        .color(ink)
+                        .single_line()
+                })
+                .on_press(on_press)
+                .build(k)
+        } else {
+            Button::new(label)
+                .variant(ButtonVariant::GhostMuted)
+                .control_size(ControlSize::Large)
+                .label_with(move |_font, ink| {
+                    text(text_label)
+                        .font(TextStyle::new(11.0, 520.0))
+                        .color(ink)
+                        .single_line()
+                })
+                .on_press(on_press)
+                .build(k)
+                .border(1.0, k.c.border_muted)
+                .radius(k.radius.md)
+        };
+        btn.key(key_id).grow(1.0).min_w(0.0).px(4.0)
+    };
+
     let row1 = row()
         .w_full()
         .gap(6.0)
@@ -822,14 +901,36 @@ fn hardware_keys_section(k: &Kit) -> El {
         .child(build_key_btn("Vol−", "VOL-"))
         .child(build_key_btn("Power", "POWER"));
 
+    let row3 = row()
+        .w_full()
+        .gap(6.0)
+        .child(build_telephony_btn(
+            "Call",
+            "panel-tel-call",
+            s.call_active,
+            State::simulate_incoming_call,
+        ))
+        .child(build_telephony_btn(
+            "Hang Up",
+            "panel-tel-hangup",
+            false,
+            State::simulate_hangup_call,
+        ))
+        .child(build_telephony_btn(
+            "SMS",
+            "panel-tel-sms",
+            false,
+            State::simulate_incoming_sms,
+        ));
+
     col()
         .w_full()
         .px(18.0)
         .pt(12.0)
         .pb(16.0)
         .gap(8.0)
-        .child(section_heading(k, "HARDWARE KEYS"))
-        .child(col().w_full().gap(6.0).child(row1).child(row2))
+        .child(section_heading(k, "HARDWARE & TELEPHONY"))
+        .child(col().w_full().gap(6.0).child(row1).child(row2).child(row3))
 }
 
 fn telemetry_row(k: &Kit, label: &'static str, value: String) -> El {

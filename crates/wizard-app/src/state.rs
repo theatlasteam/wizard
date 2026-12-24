@@ -6,10 +6,10 @@ use rune::{Color, Pixels, Tx, Waker};
 use rune_kit::Kit;
 use wizard_emu::{
     AndroidRomSpec, AndroidTouchWizConfig, Arch, BootMode, ConsoleLine, DevicePreset, DisplayMode,
-    EmuController, EmuLaunchConfig, EmuStatus, Framebuffer, LiveQemuConfig, LogLevel,
-    QemuCapabilities, QemuCommandSpec, all_presets, build_command, decode_png_to_framebuffer,
-    default_guest_paths, detect_android_emulator, detect_qemu, discover_cached_touchwiz_roms,
-    find_preset,
+    EmuController, EmuLaunchConfig, EmuStatus, FrameTransport, Framebuffer, LiveQemuConfig,
+    LogLevel, QemuCapabilities, QemuCommandSpec, all_presets, build_command,
+    decode_png_to_framebuffer, default_guest_paths, detect_android_emulator, detect_qemu,
+    discover_cached_touchwiz_roms, find_preset,
 };
 use wizard_fw::{
     FirmwarePackage, PartitionKind, TransplantConfig, build_virtio_metadata_disk,
@@ -17,6 +17,8 @@ use wizard_fw::{
 };
 
 pub const TESTDATA_DIR: &str = "/mnt/Files/wizard/testdata";
+pub const DEFAULT_TEST_CALLER: &str = "+15550199";
+pub const DEFAULT_TEST_SMS: &str = "Welcome to WIZard TouchWiz!";
 pub const SHOWCASE_KK_HOME_PNG: &str = "/mnt/Files/wizard/shots/real_kk_home.png";
 pub const SHOWCASE_KK_HOME_PPM: &str = "/mnt/Files/wizard/shots/e2e_kk_home.ppm";
 pub const SHOWCASE_JB_DRAWER_PNG: &str = "/mnt/Files/wizard/shots/real_jb_drawer.png";
@@ -65,7 +67,7 @@ pub fn load_preview_framebuffer(path: &Path) -> Option<Framebuffer> {
     }
     load_ppm_framebuffer(path)
 }
-const LIVE_POLL_INTERVAL: Duration = Duration::from_millis(33); // ~30 Hz
+const LIVE_POLL_INTERVAL: Duration = Duration::from_millis(120); // push waker drives frames; poll handles logs/stage/FPS
 
 const KEYSYM_HOME: u32 = 0xff50;
 const KEYSYM_ESCAPE: u32 = 0xff1b;
@@ -240,9 +242,12 @@ pub struct State {
 
     pub fb_pixels: Pixels,
     pub last_key_note: String,
+    pub call_active: bool,
 
     pub guest_paths: Option<(PathBuf, PathBuf)>,
     pub live_frame_count: Option<u64>,
+    pub live_fps: f32,
+    pub live_transport: Option<FrameTransport>,
     pub live_qmp_state: Option<String>,
     pub last_poll_log_count: usize,
     pub waker: Option<Waker>,
@@ -334,8 +339,11 @@ impl State {
             log_filter: LogFilter::All,
             fb_pixels,
             last_key_note: "Click bezel keys or controls below.".to_string(),
+            call_active: false,
             guest_paths,
             live_frame_count: None,
+            live_fps: 0.0,
+            live_transport: None,
             live_qmp_state: None,
             last_poll_log_count: 0,
             waker: None,
@@ -344,8 +352,9 @@ impl State {
         state
     }
 
-    /// Registers Rune's frame waker for live TouchWiz / QEMU framebuffer and log updates.
+    /// Registers Rune's frame waker for instant push-driven live TouchWiz / QEMU framebuffer updates.
     pub fn setup(&mut self, waker: Waker) {
+        self.emu.set_frame_waker(waker.clone());
         self.waker = Some(waker);
     }
 
@@ -586,13 +595,19 @@ impl State {
             let stage = self.emu.android_boot_stage();
             let completed = self.emu.android_boot_completed();
             let serial = self.emu.android_serial();
+            let fps = self.emu.live_fps().unwrap_or(0.0);
+            let transport = self.emu.android_frame_transport();
             if stage != self.android_boot_stage
                 || completed != self.android_boot_completed
                 || serial != self.android_serial
+                || (fps - self.live_fps).abs() >= 0.5
+                || transport != self.live_transport
             {
                 self.android_boot_stage = stage;
                 self.android_boot_completed = completed;
                 self.android_serial = serial;
+                self.live_fps = fps;
+                self.live_transport = transport;
                 changed = true;
             }
         }
@@ -777,20 +792,23 @@ impl State {
         self.fb_pixels.set(fb.width, fb.height, fb.pixels);
     }
 
-    /// Copies the latest frame from the live TouchWiz / QEMU VM into `fb_pixels` if changed.
+    /// Uploads the latest frame from the live TouchWiz / QEMU VM into `fb_pixels` with zero copy.
     fn pull_live_frame(&mut self) -> bool {
-        let Some((frame_count, fb)) = self.emu.live_framebuffer() else {
+        let Some((frame_count, width, height, pixels)) = self.emu.live_framebuffer_shared() else {
             return false;
         };
         if self.live_frame_count == Some(frame_count) {
             return false;
         }
-        if fb.width == 0 || fb.height == 0 || fb.pixels.len() != fb.byte_len() {
+        let expected = (width as usize)
+            .saturating_mul(height as usize)
+            .saturating_mul(4);
+        if expected == 0 || pixels.len() != expected {
             return false;
         }
         self.live_frame_count = Some(frame_count);
-        self.live_dims = (fb.width, fb.height);
-        self.fb_pixels.set(fb.width, fb.height, fb.pixels);
+        self.live_dims = (width, height);
+        self.fb_pixels.set_shared(width, height, pixels);
         true
     }
 
@@ -803,10 +821,13 @@ impl State {
     fn reset_live_fields(&mut self) {
         self.showcase_live = false;
         self.live_frame_count = None;
+        self.live_fps = 0.0;
+        self.live_transport = None;
         self.live_qmp_state = None;
         self.android_boot_stage = None;
         self.android_boot_completed = false;
         self.android_serial = None;
+        self.call_active = false;
         self.last_poll_log_count = 0;
     }
 
@@ -893,6 +914,10 @@ impl State {
                 self.android_serial = self.emu.android_serial();
                 self.android_boot_stage = self.emu.android_boot_stage();
                 self.android_boot_completed = self.emu.android_boot_completed();
+                self.live_transport = self.emu.android_frame_transport();
+                if let Some(waker) = &self.waker {
+                    self.emu.set_frame_waker(waker.clone());
+                }
                 self.last_key_note = format!(
                     "Booting {} ({}) • {}",
                     rom.model_name,
@@ -1040,17 +1065,14 @@ impl State {
         } else {
             "live QEMU"
         };
-        let res = self
-            .emu
-            .send_key(keysym, true)
-            .and_then(|()| self.emu.send_key(keysym, false));
+        let res = self.emu.tap_key(keysym);
         match res {
             Ok(()) => {
                 self.last_key_note = format!("{key_label} sent -> {target}");
                 self.emu.push_log(
                     LogLevel::Info,
                     "key",
-                    format!("Forwarded {key_label} ({keysym:#06x}) press/release to {target}"),
+                    format!("Queued atomic {key_label} ({keysym:#06x}) tap to {target}"),
                 );
             }
             Err(err) => {
@@ -1244,6 +1266,96 @@ impl State {
                 self.refresh_framebuffer();
             }
             _ => {}
+        }
+        self.sync_from_emu();
+    }
+
+    /// Simulates an incoming GSM call from [`DEFAULT_TEST_CALLER`] (toggling off if already active).
+    pub fn simulate_incoming_call(&mut self) {
+        if self.call_active {
+            self.simulate_hangup_call();
+            return;
+        }
+        if self.emu.is_android_touchwiz() {
+            match self.emu.send_incoming_call(DEFAULT_TEST_CALLER) {
+                Ok(()) => {
+                    self.call_active = true;
+                    self.last_key_note = format!("Incoming call queued ({DEFAULT_TEST_CALLER}).");
+                }
+                Err(err) => {
+                    self.last_key_note = format!("Call failed: {err}");
+                    self.emu.push_log(
+                        LogLevel::Warn,
+                        "telephony",
+                        format!("Failed queuing incoming call from {DEFAULT_TEST_CALLER}: {err}"),
+                    );
+                }
+            }
+        } else {
+            self.call_active = true;
+            self.last_key_note = format!("Simulated incoming call ({DEFAULT_TEST_CALLER}).");
+            self.emu.push_log(
+                LogLevel::Info,
+                "telephony",
+                format!("Incoming call from {DEFAULT_TEST_CALLER} (preview mode)"),
+            );
+        }
+        self.sync_from_emu();
+    }
+
+    /// Cancels or hangs up the simulated GSM call from [`DEFAULT_TEST_CALLER`].
+    pub fn simulate_hangup_call(&mut self) {
+        if self.emu.is_android_touchwiz() {
+            match self.emu.cancel_call(DEFAULT_TEST_CALLER) {
+                Ok(()) => {
+                    self.call_active = false;
+                    self.last_key_note = format!("Hang up queued ({DEFAULT_TEST_CALLER}).");
+                }
+                Err(err) => {
+                    self.call_active = false;
+                    self.last_key_note = format!("Hang up failed: {err}");
+                    self.emu.push_log(
+                        LogLevel::Warn,
+                        "telephony",
+                        format!("Failed queuing call cancel for {DEFAULT_TEST_CALLER}: {err}"),
+                    );
+                }
+            }
+        } else {
+            self.call_active = false;
+            self.last_key_note = format!("Simulated hang up ({DEFAULT_TEST_CALLER}).");
+            self.emu.push_log(
+                LogLevel::Info,
+                "telephony",
+                format!("Call from {DEFAULT_TEST_CALLER} ended (preview mode)"),
+            );
+        }
+        self.sync_from_emu();
+    }
+
+    /// Simulates an incoming SMS from [`DEFAULT_TEST_CALLER`] with a TouchWiz-themed body.
+    pub fn simulate_incoming_sms(&mut self) {
+        if self.emu.is_android_touchwiz() {
+            match self.emu.send_sms(DEFAULT_TEST_CALLER, DEFAULT_TEST_SMS) {
+                Ok(()) => {
+                    self.last_key_note = format!("SMS queued ({DEFAULT_TEST_CALLER}).");
+                }
+                Err(err) => {
+                    self.last_key_note = format!("SMS failed: {err}");
+                    self.emu.push_log(
+                        LogLevel::Warn,
+                        "telephony",
+                        format!("Failed queuing SMS from {DEFAULT_TEST_CALLER}: {err}"),
+                    );
+                }
+            }
+        } else {
+            self.last_key_note = format!("Simulated SMS ({DEFAULT_TEST_CALLER}).");
+            self.emu.push_log(
+                LogLevel::Info,
+                "telephony",
+                format!("SMS from {DEFAULT_TEST_CALLER}: {DEFAULT_TEST_SMS} (preview mode)"),
+            );
         }
         self.sync_from_emu();
     }
