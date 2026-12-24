@@ -2,12 +2,14 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use rune::{Pixels, Tx, Waker};
+use rune::{Color, Pixels, Tx, Waker};
+use rune_kit::Kit;
 use wizard_emu::{
     AndroidRomSpec, AndroidTouchWizConfig, Arch, BootMode, ConsoleLine, DevicePreset, DisplayMode,
     EmuController, EmuLaunchConfig, EmuStatus, Framebuffer, LiveQemuConfig, LogLevel,
-    QemuCapabilities, QemuCommandSpec, all_presets, build_command, default_guest_paths,
-    detect_android_emulator, detect_qemu, discover_cached_touchwiz_roms, find_preset,
+    QemuCapabilities, QemuCommandSpec, all_presets, build_command, decode_png_to_framebuffer,
+    default_guest_paths, detect_android_emulator, detect_qemu, discover_cached_touchwiz_roms,
+    find_preset,
 };
 use wizard_fw::{
     FirmwarePackage, PartitionKind, TransplantConfig, build_virtio_metadata_disk,
@@ -15,18 +17,33 @@ use wizard_fw::{
 };
 
 pub const TESTDATA_DIR: &str = "/mnt/Files/wizard/testdata";
+pub const SHOWCASE_KK_HOME_PNG: &str = "/mnt/Files/wizard/shots/real_kk_home.png";
 pub const SHOWCASE_KK_HOME_PPM: &str = "/mnt/Files/wizard/shots/e2e_kk_home.ppm";
+pub const SHOWCASE_JB_DRAWER_PNG: &str = "/mnt/Files/wizard/shots/real_jb_drawer.png";
 pub const SHOWCASE_JB_HOME_PPM: &str = "/mnt/Files/wizard/shots/e2e_jb_home.ppm";
 pub const SHOWCASE_TW_DRAWER_PPM: &str = "/mnt/Files/wizard/shots/e2e_tw_drawer.ppm";
 pub const SHOWCASE_TW_HOME_PPM: &str = "/mnt/Files/wizard/shots/e2e_tw_home.ppm";
 pub const LIVE_QEMU_WIDTH: u32 = 480;
 pub const LIVE_QEMU_HEIGHT: u32 = 800;
 
-/// Returns the best available captured TouchWiz PPM preview for a ROM's Android API level.
-pub fn preview_ppm_for_rom(rom: &AndroidRomSpec) -> Option<&'static Path> {
+/// Computes the exact logical phone screen dimensions `(screen_w, screen_h)` for a given aspect ratio.
+/// Shared by `phone_stage` and `refresh_framebuffer` so non-live displays render at exact 2× HiDPI resolution.
+pub fn compute_screen_dims(aspect: f32) -> (f32, f32) {
+    let clamped = aspect.clamp(0.45, 0.9);
+    let max_h = 520.0_f32;
+    let max_w = 360.0_f32;
+    if max_h * clamped <= max_w {
+        ((max_h * clamped).round(), max_h)
+    } else {
+        (max_w, (max_w / clamped).round())
+    }
+}
+
+/// Returns the best available captured TouchWiz preview (PNG or PPM) for a ROM's Android API level.
+pub fn preview_path_for_rom(rom: &AndroidRomSpec) -> Option<&'static Path> {
     let candidates: &[&str] = match rom.api_level() {
-        19 => &[SHOWCASE_KK_HOME_PPM],
-        16 => &[SHOWCASE_JB_HOME_PPM],
+        19 => &[SHOWCASE_KK_HOME_PNG, SHOWCASE_KK_HOME_PPM],
+        16 => &[SHOWCASE_JB_DRAWER_PNG, SHOWCASE_JB_HOME_PPM],
         10 => &[SHOWCASE_TW_DRAWER_PPM, SHOWCASE_TW_HOME_PPM],
         _ => &[],
     };
@@ -35,11 +52,25 @@ pub fn preview_ppm_for_rom(rom: &AndroidRomSpec) -> Option<&'static Path> {
         .map(Path::new)
         .find(|path| path.is_file())
 }
+
+/// Loads a preview image (`.png` or P6 `.ppm`) into an RGBA8 [`Framebuffer`].
+pub fn load_preview_framebuffer(path: &Path) -> Option<Framebuffer> {
+    if path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("png"))
+    {
+        let bytes = fs::read(path).ok()?;
+        return decode_png_to_framebuffer(&bytes).ok();
+    }
+    load_ppm_framebuffer(path)
+}
 const LIVE_POLL_INTERVAL: Duration = Duration::from_millis(33); // ~30 Hz
 
 const KEYSYM_HOME: u32 = 0xff50;
 const KEYSYM_ESCAPE: u32 = 0xff1b;
 const KEYSYM_MENU: u32 = 0xff67;
+const KEYSYM_UP: u32 = 0xff52;
 const KEYSYM_DOWN: u32 = 0xff54;
 const KEYSYM_POWER: u32 = 0x1008ff2a;
 
@@ -105,6 +136,16 @@ impl LogFilter {
             2 => LogFilter::Odin,
             3 => LogFilter::Kernel,
             _ => LogFilter::WarnErr,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            LogFilter::All => "All",
+            LogFilter::Logcat => "Logcat",
+            LogFilter::Odin => "Odin",
+            LogFilter::Kernel => "Kernel",
+            LogFilter::WarnErr => "Warn/Err",
         }
     }
 }
@@ -176,6 +217,7 @@ pub struct State {
 
     pub cached_roms: Vec<AndroidRomSpec>,
     pub active_rom: usize,
+    pub rom_focused: bool,
     pub android_emu_available: bool,
     pub android_boot_stage: Option<String>,
     pub android_boot_completed: bool,
@@ -224,13 +266,13 @@ impl State {
         let (active_rom, default_model, live_dims) = if !cached_roms.is_empty() {
             let idx = cached_roms
                 .iter()
-                .position(|r| r.model_code.eq_ignore_ascii_case("GT-S5360"))
+                .position(|r| r.model_code.eq_ignore_ascii_case("SM-G355H") && r.api_level() == 19)
                 .unwrap_or(0);
             let rom = &cached_roms[idx];
             let model = if find_preset(&rom.model_code).is_some() {
                 rom.model_code.clone()
             } else {
-                "GT-S5360".to_string()
+                "GT-I9300".to_string()
             };
             (idx, model, (rom.lcd_width, rom.lcd_height))
         } else {
@@ -264,6 +306,7 @@ impl State {
         };
         let qemu_cmd = build_command(&preset, None, None, boot_mode);
 
+        let rom_focused = !cached_roms.is_empty();
         let fb_pixels = Pixels::new();
         let mut state = Self {
             screen: Screen::Emulator,
@@ -272,6 +315,7 @@ impl State {
             selected_partition: 0,
             cached_roms,
             active_rom,
+            rom_focused,
             android_emu_available,
             android_boot_stage: None,
             android_boot_completed: false,
@@ -289,7 +333,7 @@ impl State {
             logs: Vec::new(),
             log_filter: LogFilter::All,
             fb_pixels,
-            last_key_note: "Hardware keys ready — click Power, Home, Menu, or Back".to_string(),
+            last_key_note: "Click bezel keys or controls below.".to_string(),
             guest_paths,
             live_frame_count: None,
             live_qmp_state: None,
@@ -318,6 +362,199 @@ impl State {
     /// Returns the currently selected cached ROM, if any.
     pub fn current_rom(&self) -> Option<&AndroidRomSpec> {
         self.cached_roms.get(self.active_rom)
+    }
+
+    /// Returns the currently focused TouchWiz ROM when the stage represents a ROM (rather than
+    /// one of the 6 hardware presets in Odin/Splash/Off preview mode).
+    pub fn displayed_rom(&self) -> Option<&AndroidRomSpec> {
+        if self.rom_focused {
+            self.current_rom()
+        } else {
+            None
+        }
+    }
+
+    /// Returns the active device model code, preferring the focused TouchWiz ROM even when it
+    /// is not one of the 6 preset chips (such as `SM-G355H`).
+    pub fn active_model_code(&self) -> &str {
+        if let Some(rom) = self.displayed_rom() {
+            &rom.model_code
+        } else {
+            &self.active_preset
+        }
+    }
+
+    /// Returns true if a cached bootable TouchWiz ROM exists for the given model code.
+    pub fn has_cached_rom(&self, model: &str) -> bool {
+        self.cached_roms
+            .iter()
+            .any(|r| r.model_code.eq_ignore_ascii_case(model))
+    }
+
+    /// Returns the index of the cached bootable TouchWiz ROM matching `model`, if any.
+    fn cached_rom_index_for(&self, model: &str) -> Option<usize> {
+        self.cached_roms
+            .iter()
+            .position(|r| r.model_code.eq_ignore_ascii_case(model))
+    }
+
+    /// Returns the unambiguous model code targeted by the primary toolbar CTA button.
+    pub fn boot_target_model(&self) -> String {
+        if self.screen == Screen::Inspector
+            && let Some(code) = self
+                .current_firmware()
+                .and_then(|fw| fw.model_code.as_deref())
+        {
+            return code.to_string();
+        }
+        if self.screen == Screen::Emulator && !self.rom_focused {
+            return self.active_preset.clone();
+        }
+        if let Some(rom) = self.current_rom()
+            && self.android_emu_available
+        {
+            return rom.model_code.clone();
+        }
+        self.active_preset.clone()
+    }
+
+    /// Returns the contextual toolbar action button label matching the active screen and target.
+    pub fn toolbar_action_label(&self) -> String {
+        match self.screen {
+            Screen::Inspector => {
+                if let Some(fw) = self.current_firmware()
+                    && let Some(code) = fw.model_code.as_deref()
+                {
+                    if self.has_cached_rom(code) {
+                        format!("Boot {code}")
+                    } else {
+                        "Odin Preview".to_string()
+                    }
+                } else {
+                    "Odin Preview".to_string()
+                }
+            }
+            Screen::Emulator if !self.rom_focused => {
+                if self.has_cached_rom(&self.active_preset) {
+                    format!("Boot {}", self.active_preset)
+                } else {
+                    "Boot Odin".to_string()
+                }
+            }
+            Screen::Emulator => format!("Boot {}", self.active_model_code()),
+            Screen::Console => format!("Boot {}", self.boot_target_model()),
+        }
+    }
+
+    /// Returns the contextual toolbar status `(dot_color, label)` matching the active screen and state.
+    pub fn toolbar_status_text(&self, k: &Kit) -> (Color, String) {
+        let is_live = self.is_showing_live();
+        let model_code = self.active_model_code();
+
+        if is_live && self.is_showing_android() {
+            if self.android_boot_completed {
+                return (k.c.success.fg, format!("Live • {model_code}"));
+            }
+            if self
+                .android_boot_stage
+                .as_deref()
+                .is_some_and(|st| st.contains("Android") || st.contains("runtime"))
+            {
+                return (k.c.warning.fg, "Booting • Android…".to_string());
+            }
+            return (k.c.warning.fg, format!("Booting • {model_code}…"));
+        }
+        if self.emu.is_live_qemu() {
+            return if let Some(qmp) = &self.live_qmp_state {
+                (k.c.success.fg, format!("Live • ARM64 • {qmp}"))
+            } else {
+                (k.c.success.fg, "Live • ARM64".to_string())
+            };
+        }
+        if matches!(self.emu_status, EmuStatus::Starting) {
+            return (k.c.warning.fg, "Starting…".to_string());
+        }
+        if matches!(self.emu_status, EmuStatus::Stopping) {
+            return (k.c.warning.fg, "Stopping…".to_string());
+        }
+        if matches!(self.emu_status, EmuStatus::Error(_)) {
+            return (k.c.danger.fg, "VM Error".to_string());
+        }
+
+        if self.screen == Screen::Inspector {
+            if let Some(fw) = self.current_firmware() {
+                if let Some(code) = fw.model_code.as_deref()
+                    && self.has_cached_rom(code)
+                {
+                    return (k.c.success.fg, format!("{code} Ready"));
+                }
+                let slot = fw.odin_slot.as_deref().unwrap_or("FW");
+                return (k.c.info.fg, format!("{slot} Archive"));
+            }
+            return (k.c.text_faint, "No Package".to_string());
+        }
+
+        if self.screen == Screen::Emulator && !self.rom_focused {
+            if matches!(self.emu_status, EmuStatus::OdinMode)
+                || self.display_mode == DisplayMode::OdinDownloadMode
+            {
+                return (k.c.info.fg, format!("Odin • {}", self.active_preset));
+            }
+            if self.has_cached_rom(&self.active_preset) {
+                return (k.c.success.fg, format!("{} Ready", self.active_preset));
+            }
+            return (k.c.info.fg, format!("Preview • {}", self.active_preset));
+        }
+
+        if self.screen == Screen::Emulator && self.rom_focused {
+            return (k.c.success.fg, format!("{model_code} Ready"));
+        }
+
+        if self.android_emu_available && !self.cached_roms.is_empty() {
+            (k.c.success.fg, format!("{} Ready", self.boot_target_model()))
+        } else if self.qemu_caps.any_available() {
+            (k.c.success.fg, "QEMU Ready".to_string())
+        } else {
+            (k.c.text_faint, "Preview".to_string())
+        }
+    }
+
+    /// Runs the contextual primary toolbar action (Boot matching ROM or open Odin Preview).
+    pub fn trigger_toolbar_action(&mut self) {
+        if self.screen == Screen::Inspector
+            && let Some(code) = self
+                .current_firmware()
+                .and_then(|fw| fw.model_code.clone())
+        {
+            if let Some(idx) = self.cached_rom_index_for(&code) {
+                self.active_rom = idx;
+                self.rom_focused = true;
+                self.screen = Screen::Emulator;
+                self.boot_touchwiz();
+            } else {
+                self.screen = Screen::Emulator;
+                self.showcase_live = false;
+                self.rom_focused = false;
+                if find_preset(&code).is_some() {
+                    self.active_preset = code;
+                }
+                self.set_display_mode(DisplayMode::OdinDownloadMode);
+                self.start_boot_sequence(BootMode::OdinDownloadMode);
+            }
+            return;
+        }
+        if self.screen == Screen::Emulator && !self.rom_focused {
+            if let Some(idx) = self.cached_rom_index_for(&self.active_preset.clone()) {
+                self.active_rom = idx;
+                self.rom_focused = true;
+                self.boot_touchwiz();
+            } else {
+                self.set_display_mode(DisplayMode::OdinDownloadMode);
+                self.start_boot_sequence(BootMode::OdinDownloadMode);
+            }
+            return;
+        }
+        self.boot_touchwiz();
     }
 
     /// Polls live Android TouchWiz / QEMU frames, boot stage, and logs at ~30 Hz while active.
@@ -415,6 +652,7 @@ impl State {
             return;
         };
         self.active_rom = idx;
+        self.rom_focused = true;
         if find_preset(&rom.model_code).is_some() {
             self.active_preset = rom.model_code.clone();
         }
@@ -422,8 +660,8 @@ impl State {
         if self.emu.is_live_any() {
             return;
         }
-        if let Some(ppm_path) = preview_ppm_for_rom(&rom)
-            && let Some(fb) = load_ppm_framebuffer(ppm_path)
+        if let Some(preview_path) = preview_path_for_rom(&rom)
+            && let Some(fb) = load_preview_framebuffer(preview_path)
         {
             self.showcase_live = true;
             self.display_mode = DisplayMode::TouchWizHome;
@@ -437,7 +675,10 @@ impl State {
                 "Previewing {} (Android {}) • {}",
                 rom.model_name,
                 rom.android_version,
-                rom.touchwiz_version.as_deref().unwrap_or("TouchWiz"),
+                rom.touchwiz_version
+                    .as_deref()
+                    .and_then(|tw| tw.split(" (").next())
+                    .unwrap_or("TouchWiz"),
             );
             return;
         }
@@ -474,32 +715,12 @@ impl State {
         }
     }
 
-    pub fn open_in_emulator(&mut self) {
-        if let Some(code) = self
-            .current_firmware()
-            .and_then(|fw| fw.model_code.as_deref())
-            .map(str::to_owned)
-        {
-            if let Some(rom_idx) = self
-                .cached_roms
-                .iter()
-                .position(|r| r.model_code.eq_ignore_ascii_case(&code))
-            {
-                self.active_rom = rom_idx;
-            }
-            if find_preset(&code).is_some() {
-                self.active_preset = code;
-            }
-        }
-        self.screen = Screen::Emulator;
-        self.boot_touchwiz();
-    }
-
     pub fn select_preset(&mut self, model: &str) {
         if let Some(preset) = find_preset(model) {
             self.active_preset = preset.model.clone();
             if !self.emu.is_live_any() {
                 self.showcase_live = false;
+                self.rom_focused = false;
                 self.live_dims = match preset.model.as_str() {
                     "GT-S5360" => (240, 320),
                     _ => (360, 640),
@@ -512,6 +733,7 @@ impl State {
 
     pub fn set_display_mode(&mut self, mode: DisplayMode) {
         self.showcase_live = false;
+        self.rom_focused = false;
         self.display_mode = mode;
         self.emu.set_display_mode(mode);
         self.boot_mode = match mode {
@@ -543,10 +765,10 @@ impl State {
             return;
         }
         let preset = self.current_preset().clone();
-        let (fb_w, fb_h) = match preset.model.as_str() {
-            "GT-S5360" => (240, 320),
-            _ => (360, 640),
-        };
+        // Render non-live modes (Odin, Boot Splash, Powered Off, simulated TouchWiz) at exact 2×
+        // HiDPI physical screen pixels so bitmap glyphs never suffer fractional bilinear shimmer.
+        let (screen_w, screen_h) = compute_screen_dims(preset.aspect_ratio());
+        let (fb_w, fb_h) = ((screen_w as u32) * 2, (screen_h as u32) * 2);
         self.live_dims = (fb_w, fb_h);
         let label = self.current_firmware_label();
         let fb: Framebuffer = self
@@ -657,6 +879,7 @@ impl State {
         let config = AndroidTouchWizConfig::from_rom(rom.clone());
         match self.emu.start_android_touchwiz(config) {
             Ok(()) => {
+                self.rom_focused = true;
                 if find_preset(&rom.model_code).is_some() {
                     self.active_preset = rom.model_code.clone();
                 }
@@ -899,6 +1122,7 @@ impl State {
                 "HOME" => self.send_live_key(KEYSYM_HOME, "KEY_HOME"),
                 "BACK" => self.send_live_key(KEYSYM_ESCAPE, "KEY_BACK"),
                 "MENU" => self.send_live_key(KEYSYM_MENU, "KEY_MENU"),
+                "VOL+" => self.send_live_key(KEYSYM_UP, "KEY_VOLUMEUP"),
                 "VOL-" => self.send_live_key(KEYSYM_DOWN, "KEY_VOLUMEDOWN"),
                 "POWER" => self.send_live_key(KEYSYM_POWER, "KEY_POWER"),
                 _ => {}
@@ -924,6 +1148,11 @@ impl State {
                     self.sync_from_emu();
                     return;
                 }
+                "VOL+" => {
+                    self.send_live_key(KEYSYM_UP, "KEY_VOLUMEUP");
+                    self.sync_from_emu();
+                    return;
+                }
                 "VOL-" => {
                     self.send_live_key(KEYSYM_DOWN, "KEY_VOLUMEDOWN");
                     self.sync_from_emu();
@@ -944,6 +1173,7 @@ impl State {
         }
 
         self.showcase_live = false;
+        self.rom_focused = false;
         match key {
             "HOME" => {
                 let next = match self.display_mode {
@@ -979,7 +1209,7 @@ impl State {
                 self.refresh_framebuffer();
             }
             "MENU" => {
-                self.last_key_note = "MENU key sent (KEY_MENU 0x8B)".to_string();
+                self.last_key_note = "MENU key sent (KEY_MENU 0x8B).".to_string();
                 self.emu.push_log(
                     LogLevel::Info,
                     "input",
@@ -987,15 +1217,23 @@ impl State {
                 );
             }
             "BACK" => {
-                self.last_key_note = "BACK key sent (KEY_BACK 0x9E)".to_string();
+                self.last_key_note = "BACK key sent (KEY_BACK 0x9E).".to_string();
                 self.emu.push_log(
                     LogLevel::Info,
                     "input",
                     "Capacitive KEY_BACK (scancode 158) dispatched",
                 );
             }
+            "VOL+" => {
+                self.last_key_note = "VOL+ key sent (KEY_VOLUMEUP 0x73).".to_string();
+                self.emu.push_log(
+                    LogLevel::Info,
+                    "input",
+                    "Volume rocker KEY_VOLUMEUP (scancode 115) dispatched",
+                );
+            }
             "VOL-" => {
-                self.last_key_note = "VOL- + HOME + POWER -> Odin Download Mode".to_string();
+                self.last_key_note = "VOL− + HOME + POWER → Odin Download Mode.".to_string();
                 self.emu.push_log(
                     LogLevel::Odin,
                     "sboot",
@@ -1023,13 +1261,13 @@ impl State {
                 timestamp_ms: 42,
                 level: LogLevel::Info,
                 source: "android".to_string(),
-                message: "Spawned GT-S5360 Galaxy Y (Android 2.3.6, API 10, 240x320 @ 120dpi, 512 MB RAM, GPU=swiftshader_indirect) [serial=emulator-5554]".to_string(),
+                message: "Spawned GT-S5360 Galaxy Y (Android 2.3.6, API 10, 240×320 @ 120 dpi, 290 MiB RAM, GPU=swiftshader_indirect) [serial=emulator-5554]".to_string(),
             },
             ConsoleLine {
                 timestamp_ms: 318,
                 level: LogLevel::Kernel,
                 source: "qemu".to_string(),
-                message: "Linux version 3.10.0+ (ranchu) ARMv7 Cortex-A8 — goldfish framebuffer 240x320 RGB565".to_string(),
+                message: "Linux version 3.10.0+ (ranchu) ARMv7 Cortex-A8 — goldfish framebuffer 240×320 RGB565 via ADB framebuffer".to_string(),
             },
             ConsoleLine {
                 timestamp_ms: 1120,
@@ -1071,7 +1309,7 @@ impl State {
                 timestamp_ms: 5210,
                 level: LogLevel::Info,
                 source: "android".to_string(),
-                message: "First framebuffer received (240x320) — ADB stream active".to_string(),
+                message: "First framebuffer received (240×320) — ADB stream active".to_string(),
             },
             ConsoleLine {
                 timestamp_ms: 5840,
@@ -1095,7 +1333,7 @@ impl State {
                 timestamp_ms: 38,
                 level: LogLevel::Info,
                 source: "android".to_string(),
-                message: "Spawned GT-I9300 Galaxy S III (Android 4.1.2, API 16, 720x1280 @ 320dpi, 1024 MB RAM, GPU=swiftshader_indirect) [serial=emulator-5554]".to_string(),
+                message: "Spawned GT-I9300 Galaxy S III (Android 4.1.2, API 16, 720×1280 @ 320 dpi, 1.0 GiB RAM, GPU=swiftshader_indirect) [serial=emulator-5554]".to_string(),
             },
             ConsoleLine {
                 timestamp_ms: 412,
@@ -1119,13 +1357,13 @@ impl State {
                 timestamp_ms: 3890,
                 level: LogLevel::Info,
                 source: "logcat".to_string(),
-                message: "I/SecLauncher2(  318): TouchWiz Nature UX 1.0 Home ready (5 dock icons, AccuWeather widget active)".to_string(),
+                message: "I/SecLauncher2(  318): TouchWiz Nature UX 1.0 Apps drawer ready (20 apps, 4×5 grid)".to_string(),
             },
             ConsoleLine {
                 timestamp_ms: 4410,
                 level: LogLevel::Info,
                 source: "android".to_string(),
-                message: "First console GPU framebuffer received (720x1280) — screenrecord screenshot stream active".to_string(),
+                message: "First console GPU framebuffer received (720×1280) — screenrecord screenshot stream active".to_string(),
             },
             ConsoleLine {
                 timestamp_ms: 5120,
@@ -1137,20 +1375,256 @@ impl State {
         self.last_poll_log_count = self.logs.len();
     }
 
-    /// Scene initializer: Emulator Stage showcasing Galaxy S III (4.1.2 Jelly Bean, TouchWiz Nature UX 1.0)
-    /// when cached, or falling back to Galaxy Y (2.3.6 Gingerbread, TouchWiz 3.0).
+    fn seed_kk_logs(&mut self) {
+        self.logs = vec![
+            ConsoleLine {
+                timestamp_ms: 23,
+                level: LogLevel::Info,
+                source: "android".to_string(),
+                message: "Spawned SM-G355H Galaxy Core 2 (Android 4.4.2, API 19, 480×800 @ 240 dpi, 1.0 GiB RAM, GPU=swiftshader_indirect) [serial=emulator-5554]".to_string(),
+            },
+            ConsoleLine {
+                timestamp_ms: 390,
+                level: LogLevel::Kernel,
+                source: "qemu".to_string(),
+                message: "Linux version 3.10.0+ (ranchu) ARMv7 Cortex-A8 — SELinux permissive, SwiftShader GLES2 host GPU".to_string(),
+            },
+            ConsoleLine {
+                timestamp_ms: 1510,
+                level: LogLevel::Info,
+                source: "android".to_string(),
+                message: "Emulator console connected on 127.0.0.1:5554 — authenticated PNG stream enabled".to_string(),
+            },
+            ConsoleLine {
+                timestamp_ms: 2840,
+                level: LogLevel::Info,
+                source: "logcat".to_string(),
+                message: "I/SurfaceFlinger(  114): EGL_VENDOR=Android, GL_RENDERER=Android Emulator OpenGL ES Translator (SwiftShader)".to_string(),
+            },
+            ConsoleLine {
+                timestamp_ms: 4620,
+                level: LogLevel::Info,
+                source: "logcat".to_string(),
+                message: "I/Launcher(  412): TouchWiz Essence Home ready (KOT49H.G355HXXU0AOB2, Dandelion live theme)".to_string(),
+            },
+            ConsoleLine {
+                timestamp_ms: 5180,
+                level: LogLevel::Info,
+                source: "android".to_string(),
+                message: "First console GPU framebuffer received (480×800) — screenrecord screenshot stream active".to_string(),
+            },
+            ConsoleLine {
+                timestamp_ms: 5940,
+                level: LogLevel::Info,
+                source: "android".to_string(),
+                message: "sys.boot_completed=1 — streaming live KitKat 4.4.2 frames".to_string(),
+            },
+        ];
+        self.last_poll_log_count = self.logs.len();
+    }
+
+    fn seed_multi_era_logs(&mut self) {
+        // Cohesive 24-line Android 4.4.2 KitKat (SM-G355H) boot + logcat + SurfaceFlinger + Touch trace.
+        self.logs = vec![
+            ConsoleLine {
+                timestamp_ms: 14,
+                level: LogLevel::Odin,
+                source: "odin".to_string(),
+                message: "Profile loaded: SM-G355H Galaxy Core 2 (KOT49H.G355HXXU0AOB2, ARM32, 480×800 @ 240 dpi)".to_string(),
+            },
+            ConsoleLine {
+                timestamp_ms: 32,
+                level: LogLevel::Info,
+                source: "android".to_string(),
+                message: "Allocating guest RAM 1.0 GiB, userdata 384 MiB, system 768 MiB (ext4 ro), cache 128 MiB".to_string(),
+            },
+            ConsoleLine {
+                timestamp_ms: 58,
+                level: LogLevel::Info,
+                source: "android".to_string(),
+                message: "Spawned emulator-5554 with GPU=swiftshader_indirect, -selinux permissive, -no-boot-anim".to_string(),
+            },
+            ConsoleLine {
+                timestamp_ms: 184,
+                level: LogLevel::Kernel,
+                source: "qemu".to_string(),
+                message: "Linux version 3.10.0+ (ranchu) #1 PREEMPT ARMv7 Spreadtrum SC8830 compatible profile".to_string(),
+            },
+            ConsoleLine {
+                timestamp_ms: 292,
+                level: LogLevel::Kernel,
+                source: "qemu".to_string(),
+                message: "Memory: 1.0 GiB available (kernel 6.4 MiB, ramdisk 1.8 MiB, DMA zone 128 MiB)".to_string(),
+            },
+            ConsoleLine {
+                timestamp_ms: 416,
+                level: LogLevel::Kernel,
+                source: "qemu".to_string(),
+                message: "goldfish_fb: registered 480×800 RGBA8888 primary panel, virtual size 480×1600".to_string(),
+            },
+            ConsoleLine {
+                timestamp_ms: 540,
+                level: LogLevel::Kernel,
+                source: "qemu".to_string(),
+                message: "EXT4-fs (vda): mounted /system (read-only), /data (rw, noatime), /cache (rw, nosuid)".to_string(),
+            },
+            ConsoleLine {
+                timestamp_ms: 685,
+                level: LogLevel::Kernel,
+                source: "qemu".to_string(),
+                message: "SELinux: initialized in permissive mode — Android 4.4.2 policy loaded (142 types)".to_string(),
+            },
+            ConsoleLine {
+                timestamp_ms: 912,
+                level: LogLevel::Info,
+                source: "android".to_string(),
+                message: "Emulator console connected on 127.0.0.1:5554 — authenticated PNG GPU stream enabled".to_string(),
+            },
+            ConsoleLine {
+                timestamp_ms: 1180,
+                level: LogLevel::Info,
+                source: "android".to_string(),
+                message: "ADB transport online for emulator-5554 — attaching logcat -v time".to_string(),
+            },
+            ConsoleLine {
+                timestamp_ms: 1495,
+                level: LogLevel::Info,
+                source: "logcat".to_string(),
+                message: "I/Zygote(   72): Preloading 2,894 framework classes and TouchWiz Essence resources".to_string(),
+            },
+            ConsoleLine {
+                timestamp_ms: 1860,
+                level: LogLevel::Info,
+                source: "logcat".to_string(),
+                message: "I/SurfaceFlinger(  114): EGL_VENDOR=Android, EGL_VERSION=1.4 Android META-EGL".to_string(),
+            },
+            ConsoleLine {
+                timestamp_ms: 1904,
+                level: LogLevel::Info,
+                source: "logcat".to_string(),
+                message: "I/SurfaceFlinger(  114): GL_RENDERER=Android Emulator OpenGL ES Translator (SwiftShader)".to_string(),
+            },
+            ConsoleLine {
+                timestamp_ms: 2340,
+                level: LogLevel::Info,
+                source: "logcat".to_string(),
+                message: "I/SystemServer(  248): Entropy, PowerManager, DisplayManager, and InputManager started".to_string(),
+            },
+            ConsoleLine {
+                timestamp_ms: 2815,
+                level: LogLevel::Warn,
+                source: "logcat".to_string(),
+                message: "W/PackageManager(  248): Skipping privileged HARDWARE_TEST permission for com.sec.android.app.launcher".to_string(),
+            },
+            ConsoleLine {
+                timestamp_ms: 3290,
+                level: LogLevel::Warn,
+                source: "logcat".to_string(),
+                message: "W/SensorService(  248): No hardware proximity sensor on host — using virtual stub".to_string(),
+            },
+            ConsoleLine {
+                timestamp_ms: 3745,
+                level: LogLevel::Info,
+                source: "logcat".to_string(),
+                message: "I/SystemUI(  326): StatusBar mounted — 100% battery, clock 00:02, translucent kitkat bar".to_string(),
+            },
+            ConsoleLine {
+                timestamp_ms: 4180,
+                level: LogLevel::Info,
+                source: "logcat".to_string(),
+                message: "I/Launcher(  412): TouchWiz Essence Home ready (Dandelion wallpaper, Camera + Google dock)".to_string(),
+            },
+            ConsoleLine {
+                timestamp_ms: 4520,
+                level: LogLevel::Info,
+                source: "logcat".to_string(),
+                message: "I/ActivityManager(  248): Displayed com.sec.android.app.launcher/.Launcher: +4s410ms".to_string(),
+            },
+            ConsoleLine {
+                timestamp_ms: 4790,
+                level: LogLevel::Info,
+                source: "android".to_string(),
+                message: "First console GPU framebuffer received (480×800 RGBA8, 1.5 MiB) — stream live".to_string(),
+            },
+            ConsoleLine {
+                timestamp_ms: 5110,
+                level: LogLevel::Info,
+                source: "android".to_string(),
+                message: "sys.boot_completed=1 — SM-G355H TouchWiz Essence interactive".to_string(),
+            },
+            ConsoleLine {
+                timestamp_ms: 5640,
+                level: LogLevel::Info,
+                source: "input".to_string(),
+                message: "VirtIO touch ready (abs 0..479 × 0..799) — bezel keys mapped to EV_KEY".to_string(),
+            },
+            ConsoleLine {
+                timestamp_ms: 6120,
+                level: LogLevel::Info,
+                source: "input".to_string(),
+                message: "Touch down (0.52, 0.78) -> forwarded to emulator-5554 (480×800)".to_string(),
+            },
+            ConsoleLine {
+                timestamp_ms: 6415,
+                level: LogLevel::Info,
+                source: "android".to_string(),
+                message: "Frame #418 composited (28.4 fps avg, 0 dropped frames)".to_string(),
+            },
+        ];
+        self.last_poll_log_count = self.logs.len();
+    }
+
+    /// Scene initializer: Emulator Stage showcasing Galaxy Core 2 (SM-G355H, Android 4.4.2 KitKat,
+    /// TouchWiz Essence) when cached, falling back to Jelly Bean 4.1.2 or Gingerbread 2.3.6.
     pub fn scene_emulator(&mut self) {
+        if let Some(idx) = self
+            .cached_roms
+            .iter()
+            .position(|r| r.model_code.eq_ignore_ascii_case("SM-G355H") && r.api_level() == 19)
+        {
+            let rom = self.cached_roms[idx].clone();
+            if let Some(preview_path) = preview_path_for_rom(&rom)
+                && let Some(fb) = load_preview_framebuffer(preview_path)
+            {
+                self.screen = Screen::Emulator;
+                self.active_rom = idx;
+                self.rom_focused = true;
+                self.display_mode = DisplayMode::TouchWizHome;
+                self.boot_mode = BootMode::Normal;
+                self.showcase_live = true;
+                self.android_boot_completed = true;
+                self.android_boot_stage = Some("Boot completed".to_string());
+                self.android_serial = Some("emulator-5554".to_string());
+                self.live_frame_count = Some(418);
+                self.emu_status = EmuStatus::Running {
+                    pid: None,
+                    simulated: false,
+                };
+                self.live_dims = (fb.width, fb.height);
+                self.fb_pixels.set(fb.width, fb.height, fb.pixels);
+                self.rebuild_command();
+                self.seed_kk_logs();
+                return;
+            }
+        }
+        self.scene_jellybean();
+    }
+
+    /// Scene initializer: Emulator Stage showcasing Galaxy S III (GT-I9300, Android 4.1.2 Jelly Bean,
+    /// TouchWiz Nature UX 1.0) when cached, falling back to Gingerbread 2.3.6.
+    pub fn scene_jellybean(&mut self) {
         if let Some(idx) = self
             .cached_roms
             .iter()
             .position(|r| r.model_code.eq_ignore_ascii_case("GT-I9300") && r.api_level() == 16)
         {
             let rom = self.cached_roms[idx].clone();
-            if let Some(ppm_path) = preview_ppm_for_rom(&rom)
-                && let Some(fb) = load_ppm_framebuffer(ppm_path)
+            if let Some(preview_path) = preview_path_for_rom(&rom)
+                && let Some(fb) = load_preview_framebuffer(preview_path)
             {
                 self.screen = Screen::Emulator;
                 self.active_rom = idx;
+                self.rom_focused = true;
                 if let Some(fw_idx) = self
                     .firmwares
                     .iter()
@@ -1190,6 +1664,7 @@ impl State {
         {
             self.active_rom = idx;
         }
+        self.rom_focused = true;
         if let Some(idx) = self
             .firmwares
             .iter()
@@ -1215,8 +1690,8 @@ impl State {
         let fb = self
             .cached_roms
             .get(self.active_rom)
-            .and_then(preview_ppm_for_rom)
-            .and_then(load_ppm_framebuffer)
+            .and_then(preview_path_for_rom)
+            .and_then(load_preview_framebuffer)
             .or_else(|| load_ppm_framebuffer(Path::new(SHOWCASE_TW_DRAWER_PPM)))
             .or_else(|| load_ppm_framebuffer(Path::new(SHOWCASE_TW_HOME_PPM)));
         if let Some(fb) = fb {
@@ -1232,6 +1707,7 @@ impl State {
     pub fn scene_odin(&mut self) {
         self.screen = Screen::Emulator;
         self.showcase_live = false;
+        self.rom_focused = false;
         if let Some(idx) = self
             .firmwares
             .iter()
@@ -1249,6 +1725,7 @@ impl State {
     pub fn scene_inspector(&mut self) {
         self.screen = Screen::Inspector;
         self.showcase_live = false;
+        self.rom_focused = false;
         let fw_idx = self
             .firmwares
             .iter()
@@ -1277,10 +1754,20 @@ impl State {
         self.refresh_framebuffer();
     }
 
-    /// Scene initializer: Console seeded with real Android TouchWiz logcat output.
+    /// Scene initializer: Console seeded with realistic multi-era Android TouchWiz boot telemetry.
     pub fn scene_console(&mut self) {
         self.screen = Screen::Console;
-        self.active_preset = "GT-S5360".to_string();
+        if let Some(idx) = self
+            .cached_roms
+            .iter()
+            .position(|r| r.model_code.eq_ignore_ascii_case("SM-G355H") && r.api_level() == 19)
+        {
+            self.active_rom = idx;
+            self.rom_focused = true;
+        } else {
+            self.active_preset = "GT-S5360".to_string();
+            self.rom_focused = false;
+        }
         self.showcase_live = true;
         self.android_boot_completed = true;
         self.android_boot_stage = Some("Boot completed".to_string());
@@ -1289,6 +1776,6 @@ impl State {
             pid: None,
             simulated: false,
         };
-        self.seed_touchwiz_logs();
+        self.seed_multi_era_logs();
     }
 }

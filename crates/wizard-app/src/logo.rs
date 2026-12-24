@@ -1,25 +1,25 @@
-use rune::{Color, El, LineCap, Path, Shape, canvas};
+use rune::{El, LineCap, Path, Shape, canvas};
 
-use crate::theme::{SAMSUNG_BLUE, SAMSUNG_CYAN};
+use crate::theme::{SAMSUNG_ACCENT, SAMSUNG_ACCENT_FILL};
 
 /// Renders the WIZard logo natively on the GPU via Rune vector paths:
-/// Wizard Hat cone + tilted Samsung Galaxy oval brim + TouchWiz water-droplet tip.
+/// Clean single-peak Wizard Hat cone + tilted Samsung Galaxy oval brim + floating TouchWiz water droplet.
+/// Note: `rune-shape`'s `view_box` keeps stroke widths in **points**, so widths are scaled by `size / 256.0`.
 pub fn wizard_logo(size: f32) -> El {
-    let brim = tilted_ellipse_path(128.0, 176.0, 96.0, 30.0, -10.0_f32.to_radians(), 64);
-    let ripple = "M 62 204 C 98 220 158 214 198 194";
-    let hat_cone = "M 76 164 C 88 122 106 76 122 38 C 126 30 136 30 142 40 C 154 62 162 56 176 48 C 166 78 166 122 180 156";
-    let hat_band = "M 84 146 C 114 156 146 152 174 139";
-    let droplet = "M 186 24 C 186 24 202 44 202 54 C 202 63 195 70 186 70 C 177 70 170 63 170 54 C 170 44 186 24 186 24 Z";
-    let sparkle = tilted_ellipse_path(126.0, 108.0, 7.5, 7.5, 0.0, 24);
+    let brim = tilted_ellipse_path(128.0, 184.0, 92.0, 27.0, -10.0_f32.to_radians(), 64);
+    let hat_cone = "M 74 170 C 86 122 108 74 136 40 C 154 78 168 118 182 160";
+    let hat_band = "M 88 134 C 114 142 142 138 168 127";
+    let droplet = "M 188 22 C 188 22 206 44 206 54 C 206 64 198 72 188 72 C 178 72 170 64 170 54 C 170 44 188 22 188 22 Z";
 
-    let ripple_color = Color { a: 0.50, ..SAMSUNG_CYAN };
+    let scale = size / 256.0;
+    let main_stroke = (13.5 * scale).max(1.25);
+    let band_stroke = (10.5 * scale).max(1.0);
+
     let shape = Shape::new()
-        .stroke_path(&brim, 8.5, LineCap::Round, SAMSUNG_BLUE)
-        .stroke_svg(ripple, 6.5, LineCap::Round, ripple_color)
-        .stroke_svg(hat_cone, 8.5, LineCap::Round, SAMSUNG_BLUE)
-        .stroke_svg(hat_band, 7.5, LineCap::Round, SAMSUNG_CYAN)
-        .fill_svg(droplet, SAMSUNG_CYAN)
-        .fill_path(&sparkle, SAMSUNG_CYAN)
+        .stroke_path(&brim, main_stroke, LineCap::Round, SAMSUNG_ACCENT)
+        .stroke_svg(hat_cone, main_stroke, LineCap::Round, SAMSUNG_ACCENT)
+        .stroke_svg(hat_band, band_stroke, LineCap::Round, SAMSUNG_ACCENT_FILL)
+        .fill_svg(droplet, SAMSUNG_ACCENT)
         .view_box(256.0, 256.0);
 
     canvas(shape).size(size, size)

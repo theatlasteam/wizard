@@ -1,5 +1,5 @@
 use rune::{Color, El, ScrollSpec, TextStyle, col, el, row, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, Divider, Kit, SegmentedControl};
+use rune_kit::{Button, ButtonVariant, ControlSize, Divider, Kit, SegmentedControl, SegmentedMetrics};
 
 use crate::format::log_level_color;
 use crate::state::{LogFilter, State};
@@ -8,6 +8,16 @@ pub fn view(s: &State, k: &Kit) -> El {
     let filtered = s.filtered_logs();
     let total_count = s.logs.len();
     let visible_count = filtered.len();
+
+    // Exact 28px height on both SegmentedControl and Clear button for crisp toolbar harmony.
+    let mut seg_kit = k.clone();
+    seg_kit.metrics.segmented = Some(SegmentedMetrics {
+        height: 28.0,
+        padding_x: 12.0,
+        radius: k.radius.md,
+        inset: 2.0,
+        gap: 0.0,
+    });
 
     let filter_bar = row()
         .key("console-filter-bar")
@@ -29,14 +39,14 @@ pub fn view(s: &State, k: &Kit) -> El {
             .on_pick(|s: &mut State, idx: usize, _tx| {
                 s.log_filter = LogFilter::from_index(idx);
             })
-            .build(k),
+            .build(&seg_kit),
         )
         .child(
             row()
                 .items_center()
                 .gap(14.0)
                 .child(
-                    text(format!("{visible_count}/{total_count} lines • {}", s.active_preset))
+                    text(format!("{visible_count}/{total_count} lines • {}", s.active_model_code()))
                         .font(TextStyle::new(11.5, 450.0).mono().features("'tnum' 1"))
                         .color(k.c.text_faint)
                         .single_line(),
@@ -44,7 +54,7 @@ pub fn view(s: &State, k: &Kit) -> El {
                 .child(
                     Button::new("Clear")
                         .variant(ButtonVariant::GhostMuted)
-                        .control_size(ControlSize::Regular)
+                        .control_size(ControlSize::Large)
                         .on_press(|s: &mut State| s.clear_console())
                         .build(k)
                         .key("clear-console"),
@@ -89,7 +99,7 @@ pub fn view(s: &State, k: &Kit) -> El {
                     Color::TRANSPARENT
                 })
                 .child(
-                    el().w(76.0).child(
+                    el().w(74.0).child(
                         text(format!("[{secs:>3}.{ms:03}]"))
                             .font(TextStyle::new(12.0, 440.0).mono().lh(18.0).features("'tnum' 1"))
                             .color(k.c.text_faint)
@@ -97,22 +107,19 @@ pub fn view(s: &State, k: &Kit) -> El {
                     ),
                 )
                 .child(
-                    el().w(46.0).child(
+                    el().w(44.0).child(
                         text(lvl_tag)
                             .font(TextStyle::new(11.0, 620.0).mono().lh(18.0))
                             .color(lvl_fg)
                             .single_line(),
                     ),
                 )
+                // Calm muted source column (no competing semantic color, no redundant trailing colon).
                 .child(
-                    el().w(84.0).child(
-                        text(format!("{}:", line.source))
-                            .font(TextStyle::new(12.0, 500.0).mono().lh(18.0))
-                            .color(if line.source == "logcat" {
-                                k.c.info.fg
-                            } else {
-                                k.c.text_muted
-                            })
+                    el().w(68.0).child(
+                        text(line.source.clone())
+                            .font(TextStyle::new(12.0, 480.0).mono().lh(18.0))
+                            .color(k.c.text_muted)
                             .single_line(),
                     ),
                 )
@@ -138,6 +145,49 @@ pub fn view(s: &State, k: &Kit) -> El {
         .scroll(ScrollSpec { stick_bottom: true })
         .child(log_rows);
 
+    // Sleek 34px bottom console status bar for clean studio framing.
+    let transport = if s.is_showing_android() {
+        let api = s.displayed_rom().map(|r| r.api_level()).unwrap_or(19);
+        if api >= 16 { "Console GPU" } else { "ADB Framebuffer" }
+    } else if s.emu.is_live_qemu() {
+        "VirtIO-GPU"
+    } else {
+        "Idle"
+    };
+    let serial = s.android_serial.as_deref().unwrap_or("—");
+    let right_meta = if let Some(rom) = s.displayed_rom() {
+        format!(
+            "{} • Android {} • {}×{}",
+            rom.model_code, rom.android_version, rom.lcd_width, rom.lcd_height
+        )
+    } else {
+        s.active_model_code().to_string()
+    };
+
+    let status_bar = row()
+        .key("console-status-bar")
+        .w_full()
+        .h(34.0)
+        .px(20.0)
+        .items_center()
+        .justify_between()
+        .fill(k.c.bg_base)
+        .child(
+            text(format!(
+                "Transport: {transport} • Serial: {serial} • Filter: {}",
+                s.log_filter.label()
+            ))
+            .font(TextStyle::new(11.0, 460.0).mono().features("'tnum' 1"))
+            .color(k.c.text_faint)
+            .single_line(),
+        )
+        .child(
+            text(right_meta)
+                .font(TextStyle::new(11.0, 460.0).mono().features("'tnum' 1"))
+                .color(k.c.text_faint)
+                .single_line(),
+        );
+
     col()
         .key("console-view")
         .w_full()
@@ -146,4 +196,6 @@ pub fn view(s: &State, k: &Kit) -> El {
         .child(filter_bar)
         .child(Divider::horizontal().build(k))
         .child(terminal)
+        .child(Divider::horizontal().build(k))
+        .child(status_bar)
 }

@@ -3,11 +3,11 @@ use rune_kit::{
     Badge, BadgeVariant, Button, ButtonSkin, ButtonVariant, ControlSize, Divider, Kit, ListRow,
     SegmentedControl, SegmentedMetrics,
 };
-use wizard_emu::{DevicePreset, DisplayMode};
+use wizard_emu::{AndroidRomSpec, DevicePreset, DisplayMode};
 
-use crate::format::{format_ram, preset_accent_color};
-use crate::state::State;
-use crate::theme::{BEZEL_PEBBLE, BEZEL_RIM, SAMSUNG_CYAN};
+use crate::format::{accent_badge, format_ram, preset_accent_color};
+use crate::state::{State, compute_screen_dims};
+use crate::theme::{BEZEL_PEBBLE, BEZEL_RIM, SAMSUNG_ACCENT};
 use crate::widgets::{section_heading, status_dot};
 
 pub fn view(s: &State, k: &Kit) -> El {
@@ -25,30 +25,31 @@ pub fn view(s: &State, k: &Kit) -> El {
 
 fn phone_stage(s: &State, k: &Kit, preset: &DevicePreset) -> El {
     let is_live = s.is_showing_live();
+    let active_rom = s.displayed_rom();
     let (src_w, src_h) = s.live_dims;
-    let aspect = if src_w > 0 && src_h > 0 && (is_live || preset.model == "GT-S5360") {
-        (src_w as f32 / src_h as f32).clamp(0.45, 0.9)
+    let aspect = if src_w > 0 && src_h > 0 && (is_live || active_rom.is_some() || preset.model == "GT-S5360") {
+        src_w as f32 / src_h as f32
     } else {
-        preset.aspect_ratio().clamp(0.45, 0.9)
+        preset.aspect_ratio()
     };
 
-    // 360x480 logical for 240x320 gives an exact 3.0x integer scale at 2x HiDPI (--scale 2).
-    let max_h = 520.0_f32;
-    let max_w = 360.0_f32;
-    let (screen_w, screen_h) = if max_h * aspect <= max_w {
-        ((max_h * aspect).round(), max_h)
-    } else {
-        (max_w, (max_w / aspect).round())
-    };
+    let (screen_w, screen_h) = compute_screen_dims(aspect);
     let chassis_w = screen_w + 34.0;
     let led_active = s.display_mode != DisplayMode::PoweredOff || is_live;
+    // Use Nearest for low-res Gingerbread (240px wide, exact 3.0× integer scale at 2× HiDPI)
+    // and Linear for HD captures / high-DPI Odin renders.
     let filter = if src_w <= 320 {
         ImageFilter::Nearest
     } else {
         ImageFilter::Linear
     };
 
-    let bezel_tint = preset_accent_color(preset.accent_rgb());
+    let bezel_rgb = match active_rom.map(|r| r.model_code.as_str()) {
+        Some("SM-G355H") => [0x4D, 0x67, 0x86],
+        Some(code) if code.eq_ignore_ascii_case(&preset.model) => preset.accent_rgb(),
+        _ => preset.accent_rgb(),
+    };
+    let bezel_tint = preset_accent_color(bezel_rgb);
     let chassis_color = Color {
         r: (BEZEL_PEBBLE.r * 0.68 + bezel_tint.r * 0.32).min(1.0),
         g: (BEZEL_PEBBLE.g * 0.68 + bezel_tint.g * 0.32).min(1.0),
@@ -56,6 +57,8 @@ fn phone_stage(s: &State, k: &Kit, preset: &DevicePreset) -> El {
         a: 1.0,
     };
 
+    // Balanced 3-slot top bezel so the 60×5px earpiece speaker is dead-center at chassis_w / 2.0,
+    // aligned directly above the SAMSUNG wordmark.
     let top_bezel = col()
         .w_full()
         .pt(16.0)
@@ -64,50 +67,74 @@ fn phone_stage(s: &State, k: &Kit, preset: &DevicePreset) -> El {
         .gap(8.0)
         .child(
             row()
+                .w_full()
                 .items_center()
-                .justify_center()
-                .gap(16.0)
-                // Notification LED
-                .child(
-                    el().size(7.0, 7.0)
-                        .radius(3.5)
-                        .fill(if led_active {
-                            SAMSUNG_CYAN
-                        } else {
-                            Color::srgb_u8(0x1E, 0x26, 0x33)
-                        })
-                        .border(1.0, Color { a: 0.32, ..BEZEL_RIM }),
-                )
-                // Proximity sensors
+                // Left slot: Notification LED + dual proximity sensors right-aligned next to earpiece
                 .child(
                     row()
-                        .gap(4.0)
-                        .child(el().size(5.0, 5.0).radius(2.5).fill(Color::srgb_u8(0x0A, 0x0D, 0x12)))
-                        .child(el().size(5.0, 5.0).radius(2.5).fill(Color::srgb_u8(0x0A, 0x0D, 0x12))),
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .items_center()
+                        .justify_end()
+                        .pr(14.0)
+                        .gap(12.0)
+                        .child(
+                            el().size(7.0, 7.0)
+                                .radius(3.5)
+                                .fill(if led_active {
+                                    SAMSUNG_ACCENT
+                                } else {
+                                    Color::srgb_u8(0x1E, 0x26, 0x33)
+                                })
+                                .border(1.0, Color { a: 0.32, ..BEZEL_RIM }),
+                        )
+                        .child(
+                            row()
+                                .gap(4.0)
+                                .child(
+                                    el().size(5.0, 5.0)
+                                        .radius(2.5)
+                                        .fill(Color::srgb_u8(0x0A, 0x0D, 0x12)),
+                                )
+                                .child(
+                                    el().size(5.0, 5.0)
+                                        .radius(2.5)
+                                        .fill(Color::srgb_u8(0x0A, 0x0D, 0x12)),
+                                ),
+                        ),
                 )
-                // Earpiece speaker slot
+                // Center slot: Fixed 60×5px machined earpiece speaker slot
                 .child(
                     el().size(60.0, 5.0)
                         .radius(3.0)
                         .fill(Color::srgb_u8(0x0E, 0x11, 0x17))
                         .border(1.0, Color { a: 0.42, ..BEZEL_RIM }),
                 )
-                // Front camera lens
+                // Right slot: Front camera lens left-aligned next to earpiece
                 .child(
-                    el().size(11.0, 11.0)
-                        .radius(5.5)
-                        .fill(Color::srgb_u8(0x0B, 0x12, 0x1F))
-                        .border(1.5, Color { a: 0.52, ..BEZEL_RIM })
-                        .center()
+                    row()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .items_center()
+                        .justify_start()
+                        .pl(14.0)
                         .child(
-                            el().size(4.0, 4.0)
-                                .radius(2.0)
-                                .fill(Color::srgba_u8(0x2B, 0x67, 0xA8, 0xE0)),
+                            el().size(11.0, 11.0)
+                                .radius(5.5)
+                                .fill(Color::srgb_u8(0x0B, 0x12, 0x1F))
+                                .border(1.5, Color { a: 0.52, ..BEZEL_RIM })
+                                .center()
+                                .child(
+                                    el().size(4.0, 4.0)
+                                        .radius(2.0)
+                                        .fill(Color::srgba_u8(0x2A, 0x4F, 0x7A, 0x98)),
+                                ),
                         ),
                 ),
         )
         .child(
             text("SAMSUNG")
+                .pl(2.8)
                 .font(TextStyle::new(11.5, 750.0).tracking(2.8))
                 .color(Color::srgba_u8(0xCC, 0xDA, 0xEB, 0xE0))
                 .single_line(),
@@ -118,7 +145,7 @@ fn phone_stage(s: &State, k: &Kit, preset: &DevicePreset) -> El {
         .size(screen_w, screen_h)
         .radius(4.0)
         .fill(Color::srgb_u8(0, 0, 0))
-        .border(1.0, Color::srgb_u8(6, 8, 12))
+        .border(1.0, Color::srgba_u8(0xFF, 0xFF, 0xFF, 0x16))
         .clip_rounded(4.0)
         .cursor(if s.emu.is_live_any() {
             Cursor::Pointer
@@ -215,24 +242,33 @@ fn phone_stage(s: &State, k: &Kit, preset: &DevicePreset) -> El {
         .child(screen)
         .child(bottom_bezel);
 
+    // Authentic Samsung dual Volume Rocker (VOL+ / 2px gap / VOL−) on left edge + Power on right edge.
     let phone_with_side_keys = row()
         .items_center()
-        // Left volume down key
         .child(
             col()
                 .pb(128.0)
+                .gap(2.0)
+                .child(
+                    el().key("hw-key-vol-up")
+                        .size(4.0, 34.0)
+                        .corners([3.0, 0.0, 0.0, 1.0])
+                        .fill(Color { a: 0.85, ..BEZEL_RIM })
+                        .hover_fill(SAMSUNG_ACCENT)
+                        .cursor(Cursor::Pointer)
+                        .on_press(|s: &mut State| s.press_hardware_key("VOL+")),
+                )
                 .child(
                     el().key("hw-key-vol-down")
-                        .size(4.0, 68.0)
-                        .corners([3.0, 0.0, 0.0, 3.0])
+                        .size(4.0, 34.0)
+                        .corners([1.0, 0.0, 0.0, 3.0])
                         .fill(Color { a: 0.85, ..BEZEL_RIM })
-                        .hover_fill(SAMSUNG_CYAN)
+                        .hover_fill(SAMSUNG_ACCENT)
                         .cursor(Cursor::Pointer)
                         .on_press(|s: &mut State| s.press_hardware_key("VOL-")),
                 ),
         )
         .child(chassis)
-        // Right power key
         .child(
             col()
                 .pb(176.0)
@@ -241,16 +277,13 @@ fn phone_stage(s: &State, k: &Kit, preset: &DevicePreset) -> El {
                         .size(4.0, 48.0)
                         .corners([0.0, 3.0, 3.0, 0.0])
                         .fill(Color { a: 0.85, ..BEZEL_RIM })
-                        .hover_fill(SAMSUNG_CYAN)
+                        .hover_fill(SAMSUNG_ACCENT)
                         .cursor(Cursor::Pointer)
                         .on_press(|s: &mut State| s.press_hardware_key("POWER")),
                 ),
         );
 
-    let caption = if let Some(rom) = s
-        .current_rom()
-        .filter(|r| r.model_code.eq_ignore_ascii_case(&preset.model))
-    {
+    let caption = if let Some(rom) = active_rom {
         format!(
             "{} • {} • Android {} • {}×{} • {} dpi",
             rom.model_code,
@@ -294,6 +327,8 @@ fn phone_stage(s: &State, k: &Kit, preset: &DevicePreset) -> El {
 }
 
 fn inspector_panel(s: &State, k: &Kit, preset: &DevicePreset) -> El {
+    let active_rom = s.displayed_rom();
+
     // 1. TOUCHWIZ ROMS
     let mut rom_rows = col().w_full().gap(2.0);
     if s.cached_roms.is_empty() {
@@ -304,17 +339,20 @@ fn inspector_panel(s: &State, k: &Kit, preset: &DevicePreset) -> El {
         );
     } else {
         for (idx, rom) in s.cached_roms.iter().enumerate() {
-            let active = idx == s.active_rom
-                && rom.model_code.eq_ignore_ascii_case(&preset.model);
+            let active = s.rom_focused && idx == s.active_rom;
             let tw = rom
                 .touchwiz_version
                 .as_deref()
+                .and_then(|v| v.split(" (").next())
                 .unwrap_or("TouchWiz");
             let desc = format!("{} • {tw}", rom.model_code);
-            let badge_variant = if active {
-                BadgeVariant::Accent
+            let version_badge = if active {
+                accent_badge(k, rom.android_version.clone(), true)
             } else {
-                BadgeVariant::Subtle
+                Badge::new(rom.android_version.clone())
+                    .variant(BadgeVariant::Subtle)
+                    .mono()
+                    .build(k)
             };
 
             rom_rows = rom_rows.child(
@@ -323,12 +361,7 @@ fn inspector_panel(s: &State, k: &Kit, preset: &DevicePreset) -> El {
                     .description(desc)
                     .control_size(ControlSize::Regular)
                     .selected(active)
-                    .trailing_accessory(
-                        Badge::new(rom.android_version.clone())
-                            .variant(badge_variant)
-                            .mono()
-                            .build(k),
-                    )
+                    .trailing_accessory(version_badge)
                     .on_press(move |s: &mut State| s.select_rom(idx))
                     .build(k),
             );
@@ -338,8 +371,8 @@ fn inspector_panel(s: &State, k: &Kit, preset: &DevicePreset) -> El {
     let rom_section = col()
         .w_full()
         .px(18.0)
-        .py(18.0)
-        .gap(10.0)
+        .py(11.0)
+        .gap(7.0)
         .child(
             row()
                 .w_full()
@@ -355,120 +388,103 @@ fn inspector_panel(s: &State, k: &Kit, preset: &DevicePreset) -> El {
         )
         .child(
             rom_rows
-                .max_h(196.0)
+                .max_h(228.0)
                 .scroll(ScrollSpec { stick_bottom: false }),
         );
 
-    // 2. DEVICE PRESET (compact 2x3 grid + 1-line hardware spec summary)
-    let mut row1 = row().w_full().gap(6.0);
-    let mut row2 = row().w_full().gap(6.0);
-    for (idx, p) in s.presets.iter().enumerate() {
-        let active = p.model.eq_ignore_ascii_case(&s.active_preset);
-        let btn = preset_button(k, p, active);
-        if idx < 3 {
-            row1 = row1.child(btn);
-        } else {
-            row2 = row2.child(btn);
-        }
-    }
+    // 2. When a TouchWiz ROM is focused: fixed 4-row HARDWARE PROFILE spec table (ZERO divider jump,
+    //    no confusing empty preset grid, no duplicate resolution!).
+    //    When in Odin / Preset Preview mode: symmetrical 2×3 HARDWARE PRESET chip grid with
+    //    exact horizontal text alignment + single-line non-wrapping spec line.
+    let hardware_section = if let Some(rom) = active_rom {
+        hardware_profile_section(k, rom, preset)
+    } else {
+        hardware_preset_section(s, k, preset)
+    };
 
-    let spec_summary = format!(
-        "{} • {} • {} • {}",
-        preset.soc,
-        format_ram(preset.ram_mb),
-        preset.resolution_label(),
-        preset.touchwiz_version,
-    );
-
-    let preset_section = col()
-        .w_full()
-        .px(18.0)
-        .py(18.0)
-        .gap(12.0)
-        .child(
-            row()
-                .w_full()
-                .items_center()
-                .justify_between()
-                .child(section_heading(k, "DEVICE PRESET"))
-                .child(
-                    Badge::new(preset.arch.as_str())
-                        .variant(BadgeVariant::Subtle)
-                        .mono()
-                        .build(k),
-                ),
-        )
-        .child(col().w_full().gap(6.0).child(row1).child(row2))
-        .child(
-            text(spec_summary)
-                .font(TextStyle::new(11.5, 440.0).lh(16.0))
-                .color(k.c.text_muted)
-                .wrap(),
-        );
-
-    // 3. SESSION (live TouchWiz/QEMU telemetry) or DISPLAY (idle preview switcher)
-    let session_section = if s.is_showing_live() {
+    // 3. SESSION (when live or ROM focused) or DISPLAY (Odin / Preset Preview mode)
+    let session_or_display_section = if s.is_showing_live() || active_rom.is_some() {
+        let is_live = s.is_showing_live();
         let is_android = s.is_showing_android();
-        let (w, h) = s.live_dims;
-        let api_level = s
-            .current_rom()
-            .filter(|r| r.model_code.eq_ignore_ascii_case(&preset.model))
+        let api_level = active_rom
             .map(|r| r.api_level())
             .unwrap_or_else(|| if preset.model == "GT-S5360" { 10 } else { 16 });
         let stream_headline = if is_android {
             if api_level >= 16 {
-                format!("Console GPU Stream • {w}×{h} • Touch Ready")
+                "Console GPU Stream • Touch Ready"
             } else {
-                format!("ADB Framebuffer • {w}×{h} • Touch Ready")
+                "ADB Framebuffer • Touch Ready"
             }
+        } else if is_live {
+            "VirtIO-GPU Stream • Touch Active"
         } else {
-            format!("VirtIO-GPU {w}×{h} • Touch Active")
+            "Idle • Ready to Boot"
+        };
+        let (badge_label, badge_variant, dot_color) = if is_live {
+            ("LIVE", BadgeVariant::Success, k.c.success.fg)
+        } else {
+            ("PREVIEW", BadgeVariant::Subtle, k.c.text_faint)
         };
         let stage_val = if is_android {
             s.android_boot_stage
                 .clone()
                 .unwrap_or_else(|| "Starting…".to_string())
-        } else {
+        } else if is_live {
             s.live_qmp_state
                 .clone()
                 .unwrap_or_else(|| "running".to_string())
+        } else {
+            "Ready".to_string()
         };
         let serial_val = if is_android {
             s.android_serial
                 .clone()
                 .unwrap_or_else(|| "connecting…".to_string())
-        } else {
+        } else if is_live {
             "vnc://127.0.0.1".to_string()
+        } else {
+            "—".to_string()
         };
         let frames_val = s
             .live_frame_count
             .map(|n| format!("{n}"))
             .unwrap_or_else(|| "0".to_string());
+        let input_val = if is_android {
+            if api_level >= 16 {
+                "Console TCP • 0.05 ms"
+            } else {
+                "ADB shell • ~12 ms"
+            }
+        } else if is_live {
+            "VirtIO input • 0.4 ms"
+        } else {
+            "Idle"
+        };
+        let gpu_val = if api_level >= 16 {
+            "SwiftShader GLES 2.0"
+        } else {
+            "PixelFlinger / RGB565"
+        };
 
         col()
             .w_full()
             .px(18.0)
-            .py(18.0)
-            .gap(12.0)
+            .py(11.0)
+            .gap(8.0)
             .child(
                 row()
                     .w_full()
                     .items_center()
                     .justify_between()
                     .child(section_heading(k, "SESSION"))
-                    .child(
-                        Badge::new("LIVE")
-                            .variant(BadgeVariant::Success)
-                            .mono()
-                            .build(k),
-                    ),
+                    .child(Badge::new(badge_label).variant(badge_variant).mono().build(k)),
             )
             .child(
                 row()
                     .w_full()
                     .items_center()
                     .gap(8.0)
-                    .child(status_dot(k.c.success.fg, 6.5))
+                    .child(status_dot(dot_color, 6.5))
                     .child(
                         text(stream_headline)
                             .font(TextStyle::new(11.5, 520.0))
@@ -479,10 +495,12 @@ fn inspector_panel(s: &State, k: &Kit, preset: &DevicePreset) -> El {
             .child(
                 col()
                     .w_full()
-                    .gap(7.0)
+                    .gap(6.0)
                     .child(telemetry_row(k, "Stage", stage_val))
                     .child(telemetry_row(k, "Serial", serial_val))
-                    .child(telemetry_row(k, "Frames", frames_val)),
+                    .child(telemetry_row(k, "Frames", frames_val))
+                    .child(telemetry_row(k, "Input", input_val.to_string()))
+                    .child(telemetry_row(k, "GPU", gpu_val.to_string())),
             )
     } else {
         let mode_idx = match s.display_mode {
@@ -501,11 +519,17 @@ fn inspector_panel(s: &State, k: &Kit, preset: &DevicePreset) -> El {
             inset: 2.0,
             gap: 0.0,
         });
+        let protocol_val = match s.display_mode {
+            DisplayMode::OdinDownloadMode => "Odin v3.10 USB",
+            DisplayMode::BootSplash => "S-Boot Framebuffer",
+            DisplayMode::TouchWizHome => "VirtIO-GPU Preview",
+            DisplayMode::PoweredOff => "PMIC Standby",
+        };
         col()
             .w_full()
             .px(18.0)
-            .py(18.0)
-            .gap(12.0)
+            .py(11.0)
+            .gap(8.0)
             .child(section_heading(k, "DISPLAY"))
             .child(
                 SegmentedControl::new(&["TouchWiz", "Odin", "Splash", "Off"], Some(mode_idx))
@@ -525,11 +549,28 @@ fn inspector_panel(s: &State, k: &Kit, preset: &DevicePreset) -> El {
             )
             .child(
                 text(s.last_key_note.clone())
-                    .font(TextStyle::new(11.0, 440.0).lh(15.5))
+                    .font(TextStyle::new(11.0, 440.0).lh(15.0))
                     .color(k.c.text_faint)
                     .wrap(),
             )
+            .child(
+                col()
+                    .w_full()
+                    .gap(6.0)
+                    .child(telemetry_row(k, "Protocol", protocol_val.to_string()))
+                    .child(telemetry_row(
+                        k,
+                        "Target",
+                        format!("{} • {}", preset.model, preset.arch.as_str()),
+                    )),
+            )
     };
+
+    // 4. Compact authentic RUNTIME COMMAND invocation block.
+    let cmd_section = runtime_command_section(s, k, active_rom, preset);
+
+    // 5. Symmetrical 2×3 tactile HARDWARE KEYS dock on all 4 emulator views.
+    let keys_section = hardware_keys_section(k);
 
     col()
         .key("emulator-inspector")
@@ -538,10 +579,257 @@ fn inspector_panel(s: &State, k: &Kit, preset: &DevicePreset) -> El {
         .fill(k.c.bg_base)
         .child(rom_section)
         .child(Divider::horizontal().build(k))
-        .child(preset_section)
+        .child(hardware_section)
         .child(Divider::horizontal().build(k))
-        .child(session_section)
+        .child(session_or_display_section)
+        .child(Divider::horizontal().build(k))
+        .child(cmd_section)
         .child(el().grow(1.0))
+        .child(Divider::horizontal().build(k))
+        .child(keys_section)
+}
+
+fn hardware_profile_section(k: &Kit, rom: &AndroidRomSpec, preset: &DevicePreset) -> El {
+    let (chipset, mem_mb, interface, display_api) = match rom.model_code.as_str() {
+        "SM-G355H" => (
+            "Spreadtrum SC8830",
+            rom.ram_mb,
+            "TouchWiz Essence",
+            "GLES 2.0 / SwiftShader",
+        ),
+        "GT-I9300" => (
+            "Exynos 4412 Quad",
+            rom.ram_mb,
+            "TouchWiz Nature UX 1.0",
+            "GLES 2.0 / SwiftShader",
+        ),
+        "GT-S5360" => (
+            "Broadcom BCM21553",
+            preset.ram_mb,
+            "TouchWiz 3.0",
+            "PixelFlinger / RGB565",
+        ),
+        _ => {
+            let tw = rom
+                .touchwiz_version
+                .as_deref()
+                .and_then(|v| v.split(" (").next())
+                .unwrap_or("TouchWiz");
+            let api = if rom.api_level() >= 16 {
+                "GLES 2.0 / SwiftShader"
+            } else {
+                "PixelFlinger / RGB565"
+            };
+            (preset.soc.as_str(), rom.ram_mb, tw, api)
+        }
+    };
+
+    col()
+        .w_full()
+        .px(18.0)
+        .py(11.0)
+        .gap(8.0)
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .child(section_heading(k, "HARDWARE PROFILE"))
+                .child(
+                    Badge::new("ARM32")
+                        .variant(BadgeVariant::Subtle)
+                        .mono()
+                        .build(k),
+                ),
+        )
+        .child(
+            col()
+                .w_full()
+                .gap(6.0)
+                .child(telemetry_row(k, "Chipset", chipset.to_string()))
+                .child(telemetry_row(k, "Memory", format_ram(mem_mb)))
+                .child(telemetry_row(k, "Interface", interface.to_string()))
+                .child(telemetry_row(k, "Display API", display_api.to_string())),
+        )
+}
+
+fn hardware_preset_section(s: &State, k: &Kit, preset: &DevicePreset) -> El {
+    let mut row1 = row().w_full().gap(6.0);
+    let mut row2 = row().w_full().gap(6.0);
+    for (idx, p) in s.presets.iter().enumerate() {
+        let active = p.model.eq_ignore_ascii_case(&s.active_preset);
+        let btn = preset_button(k, p, active);
+        if idx < 3 {
+            row1 = row1.child(btn);
+        } else {
+            row2 = row2.child(btn);
+        }
+    }
+
+    // Strip redundant "TouchWiz " prefix and omit resolution so this line never wraps onto 2 lines.
+    let short_tw = preset
+        .touchwiz_version
+        .strip_prefix("TouchWiz ")
+        .unwrap_or(&preset.touchwiz_version);
+    let spec_summary = format!(
+        "{} • {} • {short_tw}",
+        preset.soc,
+        format_ram(preset.ram_mb),
+    );
+
+    col()
+        .w_full()
+        .px(18.0)
+        .py(11.0)
+        .gap(8.0)
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .child(section_heading(k, "HARDWARE PRESET"))
+                .child(
+                    Badge::new(preset.arch.as_str())
+                        .variant(BadgeVariant::Subtle)
+                        .mono()
+                        .build(k),
+                ),
+        )
+        .child(col().w_full().gap(6.0).child(row1).child(row2))
+        .child(
+            text(spec_summary)
+                .font(TextStyle::new(11.5, 440.0).lh(16.0))
+                .color(k.c.text_muted)
+                .single_line()
+                .elide_middle(),
+        )
+}
+
+fn runtime_command_section(
+    s: &State,
+    k: &Kit,
+    active_rom: Option<&AndroidRomSpec>,
+    preset: &DevicePreset,
+) -> El {
+    let (engine_tag, cmd_text) = if let Some(rom) = active_rom {
+        let slug = rom.model_code.to_ascii_lowercase();
+        let extra = if rom.api_level() >= 19 {
+            "-selinux permissive"
+        } else {
+            "-read-only"
+        };
+        (
+            "ranchu",
+            format!(
+                "qemu-system-armel -avd wizard-{slug}\n-ranchu -gpu {}\n-ports 5554,5555 {extra}",
+                rom.gpu_mode
+            ),
+        )
+    } else {
+        let mode_flag = match s.display_mode {
+            DisplayMode::OdinDownloadMode => "androidboot.mode=download",
+            DisplayMode::BootSplash => "androidboot.mode=normal",
+            DisplayMode::TouchWizHome => "androidboot.mode=recovery",
+            DisplayMode::PoweredOff => "power.state=off",
+        };
+        let machine = match preset.arch {
+            wizard_emu::Arch::Arm64 => "qemu-system-aarch64 -M virt -cpu cortex-a53",
+            wizard_emu::Arch::Arm32 => "qemu-system-arm -M virt -cpu cortex-a15",
+        };
+        let tag = match s.display_mode {
+            DisplayMode::OdinDownloadMode => "odin",
+            _ => "qemu",
+        };
+        (
+            tag,
+            format!(
+                "{machine}\n-m {}M -device virtio-gpu-pci\n-append \"{mode_flag}\"",
+                preset.ram_mb
+            ),
+        )
+    };
+
+    col()
+        .w_full()
+        .px(18.0)
+        .py(12.0)
+        .gap(8.0)
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .child(section_heading(k, "RUNTIME COMMAND"))
+                .child(
+                    text(engine_tag)
+                        .font(TextStyle::new(10.5, 480.0).mono())
+                        .color(k.c.text_faint)
+                        .single_line(),
+                ),
+        )
+        .child(
+            el().w_full()
+                .px(11.0)
+                .py(8.0)
+                .fill(k.c.bg_deep)
+                .border(1.0, k.c.border_muted)
+                .radius(k.radius.md)
+                .child(
+                    text(cmd_text)
+                        .w_full()
+                        .min_w(0.0)
+                        .font(TextStyle::new(10.5, 440.0).mono().lh(15.5))
+                        .color(k.c.text_muted)
+                        .wrap(),
+                ),
+        )
+}
+
+fn hardware_keys_section(k: &Kit) -> El {
+    let build_key_btn = |label: &'static str, code: &'static str| -> El {
+        let key_code = code.to_string();
+        let text_label = label.to_string();
+        Button::new(label)
+            .variant(ButtonVariant::GhostMuted)
+            .control_size(ControlSize::Large)
+            .label_with(move |_font, ink| {
+                text(text_label)
+                    .font(TextStyle::new(11.0, 520.0))
+                    .color(ink)
+                    .single_line()
+            })
+            .on_press(move |s: &mut State| s.press_hardware_key(&key_code))
+            .build(k)
+            .key(format!("panel-key-{}", code.to_lowercase()))
+            .grow(1.0)
+            .min_w(0.0)
+            .px(4.0)
+            .border(1.0, k.c.border_muted)
+            .radius(k.radius.md)
+    };
+
+    let row1 = row()
+        .w_full()
+        .gap(6.0)
+        .child(build_key_btn("Menu", "MENU"))
+        .child(build_key_btn("Home", "HOME"))
+        .child(build_key_btn("Back", "BACK"));
+
+    let row2 = row()
+        .w_full()
+        .gap(6.0)
+        .child(build_key_btn("Vol+", "VOL+"))
+        .child(build_key_btn("Vol−", "VOL-"))
+        .child(build_key_btn("Power", "POWER"));
+
+    col()
+        .w_full()
+        .px(18.0)
+        .pt(12.0)
+        .pb(16.0)
+        .gap(8.0)
+        .child(section_heading(k, "HARDWARE KEYS"))
+        .child(col().w_full().gap(6.0).child(row1).child(row2))
 }
 
 fn telemetry_row(k: &Kit, label: &'static str, value: String) -> El {
@@ -569,30 +857,20 @@ fn preset_button(k: &Kit, preset: &DevicePreset, active: bool) -> El {
     let model = preset.model.clone();
     let label = preset.model.clone();
     let text_label = preset.model.clone();
-    let dot_color = if active {
-        SAMSUNG_CYAN
-    } else {
-        preset_accent_color(preset.accent_rgb())
-    };
 
+    // No leading dot so all 6 chip labels align horizontally to the exact pixel.
     let btn = if active {
         let skin = ButtonSkin::for_variant(k, ButtonVariant::Neutral)
             .fill(k.c.layer_03)
-            .ring(Some((1.0, k.c.border_strong)))
+            .ring(Some((1.0, SAMSUNG_ACCENT)))
             .ink(k.c.text_base);
         Button::new(label)
             .variant(ButtonVariant::Neutral)
             .skin(skin)
             .control_size(ControlSize::Large)
-            .leading(
-                el().size(6.0, 6.0)
-                    .radius(3.0)
-                    .fill(dot_color)
-                    .border(0.5, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.25 }),
-            )
             .label_with(move |_font, ink| {
                 text(text_label)
-                    .font(TextStyle::new(10.5, 580.0).mono())
+                    .font(TextStyle::new(10.5, 600.0).mono())
                     .color(ink)
                     .single_line()
             })

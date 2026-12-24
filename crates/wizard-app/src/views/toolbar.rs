@@ -1,5 +1,5 @@
-use rune::{El, TextStyle, el, row, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, Kit, SegmentedControl};
+use rune::{Color, El, TextStyle, el, row, text};
+use rune_kit::{Button, ButtonSkin, ButtonVariant, ControlSize, Kit, SegmentedControl, SegmentedMetrics};
 use wizard_emu::EmuStatus;
 
 use crate::logo::wizard_logo;
@@ -27,7 +27,15 @@ pub fn view(s: &State, k: &Kit) -> El {
                 .single_line(),
         );
 
-    // Center: Clean 3-tab segmented switcher (Emulator, Firmware, Console)
+    // Center: Clean 3-tab segmented switcher (Emulator, Firmware, Console) at exact 28px height
+    let mut seg_kit = k.clone();
+    seg_kit.metrics.segmented = Some(SegmentedMetrics {
+        height: 28.0,
+        padding_x: 12.0,
+        radius: k.radius.md,
+        inset: 2.0,
+        gap: 0.0,
+    });
     let tabs = SegmentedControl::new(&["Emulator", "Firmware", "Console"], Some(s.screen.tab_index()))
         .key("top-nav")
         .label("Workspace view")
@@ -36,42 +44,10 @@ pub fn view(s: &State, k: &Kit) -> El {
         .on_pick(|s: &mut State, idx: usize, _tx| {
             s.set_screen(Screen::from_tab_index(idx));
         })
-        .build(k);
+        .build(&seg_kit);
 
-    // Right: Crisp status dot + concise label + single primary action button
-    let (dot_color, status_text) = if is_live && s.is_showing_android() {
-        if s.android_boot_completed {
-            (k.c.success.fg, format!("Live • {}", s.active_preset))
-        } else if s
-            .android_boot_stage
-            .as_deref()
-            .is_some_and(|st| st.contains("Android") || st.contains("runtime"))
-        {
-            (k.c.warning.fg, "Booting • Android…".to_string())
-        } else {
-            (k.c.warning.fg, format!("Booting • {}…", s.active_preset))
-        }
-    } else if s.emu.is_live_qemu() {
-        if let Some(qmp) = &s.live_qmp_state {
-            (k.c.success.fg, format!("Live • ARM64 • {qmp}"))
-        } else {
-            (k.c.success.fg, "Live • ARM64".to_string())
-        }
-    } else if matches!(s.emu_status, EmuStatus::Starting) {
-        (k.c.warning.fg, "Starting…".to_string())
-    } else if matches!(s.emu_status, EmuStatus::Stopping) {
-        (k.c.warning.fg, "Stopping…".to_string())
-    } else if matches!(s.emu_status, EmuStatus::OdinMode) {
-        (k.c.info.fg, format!("Odin • {}", s.active_preset))
-    } else if matches!(s.emu_status, EmuStatus::Error(_)) {
-        (k.c.danger.fg, "VM Error".to_string())
-    } else if s.android_emu_available && !s.cached_roms.is_empty() {
-        (k.c.success.fg, "TouchWiz Ready".to_string())
-    } else if s.qemu_caps.any_available() {
-        (k.c.success.fg, "QEMU Ready".to_string())
-    } else {
-        (k.c.text_faint, "Preview".to_string())
-    };
+    // Right: Crisp status dot + concise label + cohesive Samsung Blue studio action button (28px matching tabs)
+    let (dot_color, status_text) = s.toolbar_status_text(k);
 
     let action_btn = if is_live || is_running_emu {
         Button::new("Stop")
@@ -81,10 +57,15 @@ pub fn view(s: &State, k: &Kit) -> El {
             .build(k)
             .key("toolbar-stop")
     } else {
-        Button::new("Boot TouchWiz")
-            .variant(ButtonVariant::Contrast)
+        let skin = ButtonSkin::for_variant(k, ButtonVariant::Neutral)
+            .fill(Color::srgba_u8(0x38, 0x98, 0xF5, 0x29))
+            .ring(Some((1.0, Color::srgba_u8(0x38, 0x98, 0xF5, 0x6B))))
+            .ink(Color::srgb_u8(0xE8, 0xF3, 0xFF));
+        Button::new(s.toolbar_action_label())
+            .variant(ButtonVariant::Neutral)
+            .skin(skin)
             .control_size(ControlSize::Large)
-            .on_press(|s: &mut State| s.boot_touchwiz())
+            .on_press(|s: &mut State| s.trigger_toolbar_action())
             .build(k)
             .key("toolbar-boot")
     };
