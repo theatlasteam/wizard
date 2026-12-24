@@ -174,16 +174,26 @@ jobs:
           cat > "$stage/roms/README.txt" << 'EOF'
           WIZard TouchWiz ROMs Folder
           ===========================
-          Drop prepared TouchWiz ROM directories (containing transplant_meta.json and images)
-          into this roms/ folder, or directly alongside the wizard executable.
+          Drop pre-transplanted TouchWiz ROM directories (containing transplant_meta.json
+          and images) into this roms/ folder, or directly alongside the wizard executable.
           WIZard auto-discovers them on launch and when clicking Rescan.
+
+          Tip: You can also drop raw Samsung .tar.md5 or .zip firmwares (e.g. from SamFW)
+          into firmware/ and click Boot for 1-click automatic transplanting!
           EOF
           cat > "$stage/firmware/README.txt" << 'EOF'
           WIZard Samsung Odin Firmware Folder
           ===================================
-          Drop Samsung Odin .tar, .tar.md5, or .zip firmware archives
+          Drop any Samsung TouchWiz .tar.md5, .tar, or .zip firmware archive (e.g. from SamFW)
           into this firmware/ folder, into roms/, or directly alongside the wizard executable.
-          WIZard auto-discovers them on launch and when clicking Rescan.
+
+          Open WIZard and click Boot — WIZard automatically extracts, unsparses, downloads
+          the matching AOSP Ranchu kernel/HAL base, transplants the image, and boots TouchWiz
+          in the background with live progress!
+
+          Note (Linux): first-time auto-transplanting raw .tar.md5/.zip images requires
+          e2fsprogs and mtools installed on PATH. Pre-transplanted folders in roms/ work
+          everywhere without extra tools.
           EOF
           cp "${CARGO_TARGET_DIR}/${{ matrix.target }}/release/wizard${{ matrix.bin_ext }}" "$stage/"
           chmod +x "$stage/wizard${{ matrix.bin_ext }}"
@@ -202,16 +212,24 @@ jobs:
           @(
             "WIZard TouchWiz ROMs Folder"
             "==========================="
-            "Drop prepared TouchWiz ROM directories (containing transplant_meta.json and images)"
-            "into this roms/ folder, or directly alongside wizard.exe."
+            "Drop pre-transplanted TouchWiz ROM directories (containing transplant_meta.json"
+            "and images) into this roms/ folder, or directly alongside wizard.exe."
             "WIZard auto-discovers them on launch and when clicking Rescan."
+            ""
+            "Tip: You can also drop raw Samsung .tar.md5 or .zip firmwares (e.g. from SamFW)"
+            "into firmware/ and click Boot for 1-click automatic transplanting!"
           ) | Set-Content -Path (Join-Path $stage "roms\README.txt") -Encoding UTF8
           @(
             "WIZard Samsung Odin Firmware Folder"
             "==================================="
-            "Drop Samsung Odin .tar, .tar.md5, or .zip firmware archives"
+            "Drop any Samsung TouchWiz .tar.md5, .tar, or .zip firmware archive (e.g. from SamFW)"
             "into this firmware/ folder, into roms/, or directly alongside wizard.exe."
-            "WIZard auto-discovers them on launch and when clicking Rescan."
+            ""
+            "Open WIZard and click Boot - WIZard automatically extracts, unsparses, downloads"
+            "the matching AOSP Ranchu kernel/HAL base, transplants the image, and boots TouchWiz"
+            "in the background with live progress!"
+            ""
+            "Note: Pre-transplanted ROM folders in roms/ also continue to work everywhere."
           ) | Set-Content -Path (Join-Path $stage "firmware\README.txt") -Encoding UTF8
           $binPath = Join-Path $env:CARGO_TARGET_DIR "${{ matrix.target }}\release\wizard${{ matrix.bin_ext }}"
           Copy-Item $binPath $stage
@@ -334,6 +352,15 @@ jobs:
               done
             fi
             echo ""
+            echo "### 1-Click SamFW \`.tar.md5\` / \`.zip\` Auto-Transplant & Boot"
+            echo "Drop any Samsung TouchWiz \`.tar.md5\` or \`.zip\` firmware (e.g. from SamFW) into \`firmware/\` (or directly next to \`wizard\` / \`wizard.exe\`), open WIZard, and click **Boot**:"
+            echo "- Automatically extracts and unsparses \`system.img\` / \`factoryfs.rfs\`"
+            echo "- Downloads the matching official AOSP Ranchu kernel/HAL base on demand"
+            echo "- Transplants and caches the ROM in the background with live UI progress"
+            echo "- Immediately boots TouchWiz once ready"
+            echo ""
+            echo "> **Linux note:** First-time auto-transplanting raw \`.tar.md5\`/\`.zip\` images requires \`e2fsprogs\` and \`mtools\`. Pre-transplanted ROM folders in \`roms/\` continue to work everywhere."
+            echo ""
             echo "### Self-Contained Runtime"
             echo "Every release archive bundles a stripped portable \`runtime/\` directory containing:"
             echo "- \`qemu-system-armel-headless\` (+ SwiftShader GLES software renderer & \`lib/\` configs)"
@@ -347,10 +374,10 @@ jobs:
             echo "   \`\`\`text"
             echo "   wizard(.exe)     # WIZard Studio binary"
             echo "   runtime/         # Bundled QEMU ARMel + SwiftShader + ADB (auto-detected)"
-            echo "   roms/            # Drop prepared TouchWiz ROM folders here (or beside wizard)"
-            echo "   firmware/        # Drop Odin .tar / .tar.md5 / .zip files here (or in roms/ or beside wizard)"
+            echo "   firmware/        # Drop SamFW Odin .tar / .tar.md5 / .zip files here (or beside wizard)"
+            echo "   roms/            # Pre-transplanted TouchWiz ROM folders also auto-discovered here"
             echo "   \`\`\`"
-            echo "3. Run \`./wizard\` (Linux/macOS) or \`wizard.exe\` (Windows)."
+            echo "3. Run \`./wizard\` (Linux/macOS) or \`wizard.exe\` (Windows) and click **Boot**."
             echo "4. See \`README.md\` inside the archive (or in the repository) for full usage instructions."
             echo ""
             echo "### Verify Checksums"

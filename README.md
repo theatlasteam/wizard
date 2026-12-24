@@ -156,22 +156,27 @@ Every GitHub Release archive ships with a portable folder layout right next to t
 ```text
 wizard(.exe)     # WIZard Studio binary
 runtime/         # Bundled qemu-system-armel-headless(.exe), SwiftShader GLES, lib/ configs, and adb(.exe)
-roms/            # Drop prepared TouchWiz ROM directories here (auto-discovered)
-firmware/        # Drop Samsung Odin .tar / .tar.md5 / .zip archives here (auto-discovered)
+firmware/        # Drop Samsung Odin .tar / .tar.md5 / .zip archives here (1-click auto-transplant & boot)
+roms/            # Pre-transplanted TouchWiz ROM directories also auto-discovered here
 ```
 
 WIZard auto-discovers everything portably across Linux, Windows, and macOS:
 
 - **Runtime:** `<exe_dir>/runtime/`, `<exe_dir>/../runtime/`, `./runtime/`, then `ANDROID_SDK_ROOT` / `ANDROID_HOME` and standard OS SDK paths — **no Android Studio or separate Android SDK install required.**
-- **ROMs:** `<exe_dir>/roms/`, `<exe_dir>/`, `<exe_dir>/../roms/`, `./roms/`, then OS cache (`%LOCALAPPDATA%\wizard-android\roms` on Windows, `~/Library/Caches/wizard-android/roms` on macOS, `~/.cache/wizard-android/roms` on Linux).
 - **Odin Firmware:** `<exe_dir>/firmware/`, `<exe_dir>/roms/`, `<exe_dir>/`, `./firmware/`, `./roms/`, `./testdata/`, then `<cache_root>/firmware/`.
+- **ROMs:** `<exe_dir>/roms/`, `<exe_dir>/`, `<exe_dir>/../roms/`, `./roms/`, then OS cache (`%LOCALAPPDATA%\wizard-android\roms` on Windows, `~/Library/Caches/wizard-android/roms` on macOS, `~/.cache/wizard-android/roms` on Linux).
+
+#### 1-Click SamFW Firmware Flow
 
 1. Download and extract the archive for your platform from [GitHub Releases](https://github.com/theatlasteam/wizard/releases).
 2. Keep the `runtime/` directory alongside `wizard` / `wizard.exe`.
-3. Drop your Odin `.tar.md5` / `.tar` / `.zip` archives into `firmware/` (or `roms/` / alongside `wizard`), and prepared TouchWiz ROM folders into `roms/` (or alongside `wizard`).
-4. Launch `./wizard` (Linux/macOS) or `wizard.exe` (Windows).
+3. Download any Samsung TouchWiz **`.tar.md5`** or **`.zip`** firmware (e.g., from **SamFW**) and drop it into `firmware/` (or directly next to `wizard` / `wizard.exe`).
+4. Open WIZard, select the firmware in **Emulator** (`ODIN` badge) or **Firmware**, and click **Boot** — WIZard runs in the background to extract, unsparse, download the matching AOSP Ranchu kernel/HAL base, transplant it, and boot TouchWiz automatically.
 
-> **Note:** Proprietary Samsung ROMs are **not** included in release archives — bring your own Odin `.tar.md5` / `.zip` firmware.
+> **Notes:**
+> - **Linux first-time auto-transplant:** install `e2fsprogs` and `mtools` (`debugfs`, `e2fsck`, `resize2fs`, `mke2fs`, `mcopy`, etc.) to unpack and patch raw `.tar.md5` / `.zip` system images on first boot.
+> - **Pre-transplanted ROM folders** dropped into `roms/` also continue to work everywhere with zero transplant step.
+> - Proprietary Samsung ROMs are **not** included in release archives — bring your own Odin `.tar.md5` / `.zip` firmware.
 
 ### Building from Source
 

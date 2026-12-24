@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use rune::{Color, Pixels, Tx, Waker};
@@ -13,8 +14,8 @@ use wizard_emu::{
     detect_android_emulator, detect_qemu, discover_cached_touchwiz_roms, find_preset,
 };
 use wizard_fw::{
-    FirmwarePackage, PartitionKind, TransplantConfig, build_virtio_metadata_disk,
-    default_api10_base_dir, default_rom_cache_dir, prepare_touchwiz_rom, scan_firmware_dir,
+    FirmwarePackage, UniversalTransplantConfig, build_virtio_metadata_disk, default_rom_cache_dir,
+    prepare_any_touchwiz_firmware, scan_firmware_dir,
 };
 
 pub const TESTDATA_DIR: &str = "/mnt/Files/wizard/testdata";
@@ -284,6 +285,22 @@ pub fn load_ppm_framebuffer(path: &Path) -> Option<Framebuffer> {
     })
 }
 
+enum PrepUpdate {
+    Progress(String),
+    Done(Result<Box<AndroidRomSpec>, String>),
+}
+
+pub struct PreparingFirmware {
+    pub label: String,
+    pub model_code: String,
+    pub stage: String,
+    rx: mpsc::Receiver<PrepUpdate>,
+}
+
+fn canonical_or_raw(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
 pub struct State {
     pub screen: Screen,
     pub firmwares: Vec<FirmwarePackage>,
@@ -293,6 +310,8 @@ pub struct State {
     pub cached_roms: Vec<AndroidRomSpec>,
     pub active_rom: usize,
     pub rom_focused: bool,
+    pub selected_bootable_fw: Option<usize>,
+    pub preparing_firmware: Option<PreparingFirmware>,
     pub android_emu_available: bool,
     pub android_boot_stage: Option<String>,
     pub android_boot_completed: bool,
@@ -394,6 +413,8 @@ impl State {
             cached_roms,
             active_rom,
             rom_focused,
+            selected_bootable_fw: None,
+            preparing_firmware: None,
             android_emu_available,
             android_boot_stage: None,
             android_boot_completed: false,
@@ -434,7 +455,11 @@ impl State {
         let prev_fw = self
             .firmwares
             .get(self.active_fw)
-            .map(|fw| fs::canonicalize(&fw.path).unwrap_or_else(|_| fw.path.clone()));
+            .map(|fw| canonical_or_raw(&fw.path));
+        let prev_bootable_fw = self
+            .selected_bootable_fw
+            .and_then(|idx| self.firmwares.get(idx))
+            .map(|fw| canonical_or_raw(&fw.path));
 
         self.cached_roms = discover_cached_touchwiz_roms();
         self.firmwares = discover_firmwares();
@@ -442,20 +467,33 @@ impl State {
 
         self.active_rom = prev_rom
             .and_then(|key| {
-                self.cached_roms.iter().position(|r| {
-                    fs::canonicalize(&r.output_dir).unwrap_or_else(|_| r.output_dir.clone()) == key
-                })
+                self.cached_roms
+                    .iter()
+                    .position(|r| canonical_or_raw(&r.output_dir) == key)
             })
             .unwrap_or(0);
         if self.cached_roms.is_empty() {
             self.rom_focused = false;
         }
 
+        let cached_dirs: BTreeSet<PathBuf> = self
+            .cached_roms
+            .iter()
+            .map(|r| canonical_or_raw(&r.output_dir))
+            .collect();
+        self.selected_bootable_fw = prev_bootable_fw.and_then(|key| {
+            self.firmwares.iter().position(|fw| {
+                canonical_or_raw(&fw.path) == key
+                    && fw.has_bootable_system_partition()
+                    && !cached_dirs.contains(&canonical_or_raw(&default_rom_cache_dir(&fw.path)))
+            })
+        });
+
         let next_fw = prev_fw
             .and_then(|key| {
-                self.firmwares.iter().position(|fw| {
-                    fs::canonicalize(&fw.path).unwrap_or_else(|_| fw.path.clone()) == key
-                })
+                self.firmwares
+                    .iter()
+                    .position(|fw| canonical_or_raw(&fw.path) == key)
             })
             .unwrap_or(0);
         if next_fw != self.active_fw {
@@ -534,11 +572,53 @@ impl State {
             .position(|r| r.model_code.eq_ignore_ascii_case(model))
     }
 
+    /// Returns the index of a cached ROM matching `fw` by default cache dir or model code.
+    pub fn cached_rom_index_for_firmware(&self, fw: &FirmwarePackage) -> Option<usize> {
+        let target_dir = canonical_or_raw(&default_rom_cache_dir(&fw.path));
+        if let Some(idx) = self
+            .cached_roms
+            .iter()
+            .position(|r| canonical_or_raw(&r.output_dir) == target_dir)
+        {
+            return Some(idx);
+        }
+        fw.model_code
+            .as_deref()
+            .and_then(|code| self.cached_rom_index_for(code))
+    }
+
+    /// Returns all discovered firmwares with a bootable `system` partition whose default
+    /// ROM cache directory is not already present in `self.cached_roms`.
+    pub fn unprepared_bootable_firmwares(&self) -> Vec<(usize, &FirmwarePackage)> {
+        let cached_dirs: BTreeSet<PathBuf> = self
+            .cached_roms
+            .iter()
+            .map(|r| canonical_or_raw(&r.output_dir))
+            .collect();
+        self.firmwares
+            .iter()
+            .enumerate()
+            .filter(|(_, fw)| {
+                fw.has_bootable_system_partition()
+                    && !cached_dirs.contains(&canonical_or_raw(&default_rom_cache_dir(&fw.path)))
+            })
+            .collect()
+    }
+
     /// Returns the unambiguous model code targeted by the primary toolbar CTA button.
     pub fn boot_target_model(&self) -> String {
         if self.screen == Screen::Inspector
             && let Some(code) = self
                 .current_firmware()
+                .and_then(|fw| fw.model_code.as_deref())
+        {
+            return code.to_string();
+        }
+        if self.screen == Screen::Emulator
+            && let Some(fw_idx) = self.selected_bootable_fw
+            && let Some(code) = self
+                .firmwares
+                .get(fw_idx)
                 .and_then(|fw| fw.model_code.as_deref())
         {
             return code.to_string();
@@ -556,19 +636,37 @@ impl State {
 
     /// Returns the contextual toolbar action button label matching the active screen and target.
     pub fn toolbar_action_label(&self) -> String {
+        if self.preparing_firmware.is_some() {
+            return "Preparing…".to_string();
+        }
         match self.screen {
             Screen::Inspector => {
-                if let Some(fw) = self.current_firmware()
-                    && let Some(code) = fw.model_code.as_deref()
-                {
-                    if self.has_cached_rom(code) {
-                        format!("Boot {code}")
-                    } else {
-                        "Odin Preview".to_string()
+                if let Some(fw) = self.current_firmware() {
+                    if fw.has_bootable_system_partition() {
+                        if let Some(code) = fw.model_code.as_deref() {
+                            return format!("Boot {code}");
+                        }
+                        return "Prepare & Boot".to_string();
                     }
-                } else {
-                    "Odin Preview".to_string()
+                    if let Some(code) = fw.model_code.as_deref()
+                        && self.has_cached_rom(code)
+                    {
+                        return format!("Boot {code}");
+                    }
                 }
+                "Odin Preview".to_string()
+            }
+            Screen::Emulator if self.selected_bootable_fw.is_some() => {
+                if let Some(fw) = self
+                    .selected_bootable_fw
+                    .and_then(|idx| self.firmwares.get(idx))
+                {
+                    if let Some(code) = fw.model_code.as_deref() {
+                        return format!("Boot {code}");
+                    }
+                    return "Prepare & Boot".to_string();
+                }
+                "Prepare & Boot".to_string()
             }
             Screen::Emulator if !self.rom_focused => {
                 if self.has_cached_rom(&self.active_preset) {
@@ -584,6 +682,10 @@ impl State {
 
     /// Returns the contextual toolbar status `(dot_color, label)` matching the active screen and state.
     pub fn toolbar_status_text(&self, k: &Kit) -> (Color, String) {
+        if let Some(prep) = &self.preparing_firmware {
+            return (k.c.info.fg, format!("Preparing {}…", prep.model_code));
+        }
+
         let is_live = self.is_showing_live();
         let model_code = self.active_model_code();
 
@@ -619,6 +721,13 @@ impl State {
 
         if self.screen == Screen::Inspector {
             if let Some(fw) = self.current_firmware() {
+                if fw.has_bootable_system_partition() {
+                    let code = fw.model_code.as_deref().unwrap_or("TouchWiz");
+                    if self.cached_rom_index_for_firmware(fw).is_some() {
+                        return (k.c.success.fg, format!("{code} Ready"));
+                    }
+                    return (k.c.info.fg, format!("{code} • Odin Archive"));
+                }
                 if let Some(code) = fw.model_code.as_deref()
                     && self.has_cached_rom(code)
                 {
@@ -628,6 +737,14 @@ impl State {
                 return (k.c.info.fg, format!("{slot} Archive"));
             }
             return (k.c.text_faint, "No Package".to_string());
+        }
+
+        if self.screen == Screen::Emulator
+            && let Some(fw_idx) = self.selected_bootable_fw
+            && let Some(fw) = self.firmwares.get(fw_idx)
+        {
+            let code = fw.model_code.as_deref().unwrap_or("Odin");
+            return (k.c.info.fg, format!("Odin • {code}"));
         }
 
         if self.screen == Screen::Emulator && !self.rom_focused {
@@ -655,28 +772,52 @@ impl State {
         }
     }
 
-    /// Runs the contextual primary toolbar action (Boot matching ROM or open Odin Preview).
+    /// Runs the contextual primary toolbar action (Boot matching ROM, auto-transplant SamFW
+    /// firmware, or open Odin Preview).
     pub fn trigger_toolbar_action(&mut self) {
+        if self.preparing_firmware.is_some() {
+            return;
+        }
         if self.screen == Screen::Inspector
-            && let Some(code) = self
-                .current_firmware()
-                .and_then(|fw| fw.model_code.clone())
+            && let Some(fw) = self.current_firmware().cloned()
         {
-            if let Some(idx) = self.cached_rom_index_for(&code) {
-                self.active_rom = idx;
-                self.rom_focused = true;
-                self.screen = Screen::Emulator;
-                self.boot_touchwiz();
-            } else {
-                self.screen = Screen::Emulator;
-                self.showcase_live = false;
-                self.rom_focused = false;
-                if find_preset(&code).is_some() {
-                    self.active_preset = code;
+            if fw.has_bootable_system_partition() {
+                if let Some(idx) = self.cached_rom_index_for_firmware(&fw) {
+                    self.active_rom = idx;
+                    self.rom_focused = true;
+                    self.selected_bootable_fw = None;
+                    self.screen = Screen::Emulator;
+                    self.boot_touchwiz();
+                } else {
+                    self.start_prepare_and_boot_firmware(self.active_fw);
                 }
-                self.set_display_mode(DisplayMode::OdinDownloadMode);
-                self.start_boot_sequence(BootMode::OdinDownloadMode);
+                return;
             }
+            if let Some(code) = fw.model_code {
+                if let Some(idx) = self.cached_rom_index_for(&code) {
+                    self.active_rom = idx;
+                    self.rom_focused = true;
+                    self.selected_bootable_fw = None;
+                    self.screen = Screen::Emulator;
+                    self.boot_touchwiz();
+                } else {
+                    self.screen = Screen::Emulator;
+                    self.showcase_live = false;
+                    self.rom_focused = false;
+                    self.selected_bootable_fw = None;
+                    if find_preset(&code).is_some() {
+                        self.active_preset = code;
+                    }
+                    self.set_display_mode(DisplayMode::OdinDownloadMode);
+                    self.start_boot_sequence(BootMode::OdinDownloadMode);
+                }
+                return;
+            }
+        }
+        if self.screen == Screen::Emulator
+            && let Some(fw_idx) = self.selected_bootable_fw
+        {
+            self.start_prepare_and_boot_firmware(fw_idx);
             return;
         }
         if self.screen == Screen::Emulator && !self.rom_focused {
@@ -693,9 +834,167 @@ impl State {
         self.boot_touchwiz();
     }
 
-    /// Polls live Android TouchWiz / QEMU frames, boot stage, and logs at ~30 Hz while active.
+    /// Launches non-blocking background auto-transplanting for a bootable SamFW `.tar.md5`/`.zip`
+    /// firmware package and automatically boots it once ready.
+    pub fn start_prepare_and_boot_firmware(&mut self, fw_idx: usize) {
+        if self.preparing_firmware.is_some() {
+            return;
+        }
+        let Some(fw) = self.firmwares.get(fw_idx).cloned() else {
+            return;
+        };
+        if !fw.has_bootable_system_partition() {
+            return;
+        }
+
+        if self.emu.is_running() || self.emu.is_live_any() {
+            self.emu.stop();
+        }
+        self.reset_live_fields();
+
+        let output_dir = default_rom_cache_dir(&fw.path);
+        let model_code = fw
+            .model_code
+            .clone()
+            .unwrap_or_else(|| "TouchWiz".to_string());
+        let label = fw
+            .model_name
+            .clone()
+            .unwrap_or_else(|| fw.file_name.clone());
+        let initial_stage = "Inspecting Samsung Odin firmware archive…".to_string();
+
+        self.screen = Screen::Emulator;
+        self.showcase_live = false;
+        self.rom_focused = false;
+        self.selected_bootable_fw = Some(fw_idx);
+        if find_preset(&model_code).is_some() {
+            self.active_preset = model_code.clone();
+        }
+        self.display_mode = DisplayMode::BootSplash;
+        self.last_key_note = format!("Preparing {label}…");
+        self.emu.push_log(
+            LogLevel::Info,
+            "transplant",
+            format!(
+                "Starting auto-transplant for {} -> {}",
+                fw.file_name,
+                output_dir.display()
+            ),
+        );
+        self.sync_from_emu();
+        self.refresh_framebuffer();
+
+        let (tx, rx) = mpsc::channel();
+        let waker = self.waker.clone();
+        let fw_path = fw.path.clone();
+
+        self.preparing_firmware = Some(PreparingFirmware {
+            label,
+            model_code,
+            stage: initial_stage,
+            rx,
+        });
+
+        if let Some(w) = &waker {
+            w();
+        }
+
+        std::thread::spawn(move || {
+            let cfg = UniversalTransplantConfig {
+                firmware_path: fw_path,
+                output_dir,
+                auto_download_base: true,
+            };
+            let res = prepare_any_touchwiz_firmware(&cfg, &mut |msg| {
+                let _ = tx.send(PrepUpdate::Progress(msg.to_string()));
+                if let Some(w) = &waker {
+                    w();
+                }
+            });
+            let update = match res {
+                Ok(transplanted) => {
+                    let spec = AndroidRomSpec::from_rom_dir(&transplanted.output_dir)
+                        .unwrap_or_else(|_| {
+                            AndroidRomSpec::from_transplanted(
+                                &transplanted,
+                                transplanted.output_dir.clone(),
+                            )
+                        });
+                    PrepUpdate::Done(Ok(Box::new(spec)))
+                }
+                Err(err) => PrepUpdate::Done(Err(err.to_string())),
+            };
+            let _ = tx.send(update);
+            if let Some(w) = &waker {
+                w();
+            }
+        });
+    }
+
+    /// Polls live Android TouchWiz / QEMU frames, background firmware preparation, boot stage,
+    /// and logs at ~30 Hz while active.
     pub fn poll(&mut self, _now: f64, tx: &mut Tx) -> bool {
         let mut changed = false;
+
+        let mut prep_finished: Option<Result<Box<AndroidRomSpec>, String>> = None;
+        let mut prep_progress: Vec<String> = Vec::new();
+        if let Some(prep) = &mut self.preparing_firmware {
+            while let Ok(update) = prep.rx.try_recv() {
+                match update {
+                    PrepUpdate::Progress(msg) => {
+                        prep.stage = msg.clone();
+                        prep_progress.push(msg);
+                        changed = true;
+                    }
+                    PrepUpdate::Done(res) => {
+                        prep_finished = Some(res);
+                        changed = true;
+                    }
+                }
+            }
+        }
+        for msg in prep_progress {
+            self.last_key_note = msg.clone();
+            self.emu.push_log(LogLevel::Info, "transplant", msg);
+        }
+        if let Some(res) = prep_finished {
+            self.preparing_firmware = None;
+            match res {
+                Ok(spec_box) => {
+                    let spec = *spec_box;
+                    self.selected_bootable_fw = None;
+                    let spec_dir = canonical_or_raw(&spec.output_dir);
+                    if let Some(existing) = self
+                        .cached_roms
+                        .iter()
+                        .position(|r| canonical_or_raw(&r.output_dir) == spec_dir)
+                    {
+                        self.cached_roms[existing] = spec.clone();
+                        self.active_rom = existing;
+                    } else {
+                        self.cached_roms.push(spec.clone());
+                        self.active_rom = self.cached_roms.len() - 1;
+                    }
+                    self.rom_focused = true;
+                    self.emu.push_log(
+                        LogLevel::Info,
+                        "transplant",
+                        "Transplant ready — launching TouchWiz VM...",
+                    );
+                    self.sync_from_emu();
+                    self.launch_android_rom(spec);
+                    tx.wake_after(LIVE_POLL_INTERVAL);
+                    return true;
+                }
+                Err(err) => {
+                    self.emu.push_log(LogLevel::Error, "transplant", err.clone());
+                    self.last_key_note = format!("Prepare failed: {err}");
+                    self.sync_from_emu();
+                }
+            }
+        } else if !self.showcase_live && self.preparing_firmware.is_some() && changed {
+            self.sync_from_emu();
+        }
 
         if self.pull_live_frame() {
             changed = true;
@@ -770,7 +1069,7 @@ impl State {
             changed = true;
         }
 
-        if live || next_status.is_active() {
+        if live || next_status.is_active() || self.preparing_firmware.is_some() {
             tx.wake_after(LIVE_POLL_INTERVAL);
         }
 
@@ -814,6 +1113,7 @@ impl State {
         };
         self.active_rom = idx;
         self.rom_focused = true;
+        self.selected_bootable_fw = None;
         if find_preset(&rom.model_code).is_some() {
             self.active_preset = rom.model_code.clone();
         }
@@ -876,9 +1176,45 @@ impl State {
         }
     }
 
+    pub fn select_bootable_firmware(&mut self, fw_idx: usize) {
+        let Some(fw) = self.firmwares.get(fw_idx) else {
+            return;
+        };
+        if !fw.has_bootable_system_partition() {
+            return;
+        }
+        let model_name = fw
+            .model_name
+            .clone()
+            .or_else(|| fw.model_code.clone())
+            .unwrap_or_else(|| fw.file_name.clone());
+        let file_name = fw.file_name.clone();
+        let matched_preset = fw
+            .model_code
+            .as_deref()
+            .filter(|code| find_preset(code).is_some())
+            .map(str::to_owned);
+        self.selected_bootable_fw = Some(fw_idx);
+        self.active_fw = fw_idx;
+        self.selected_partition = 0;
+        self.rom_focused = false;
+        if let Some(code) = matched_preset {
+            self.active_preset = code;
+        }
+        self.showcase_live = false;
+        self.display_mode = DisplayMode::OdinDownloadMode;
+        self.last_key_note =
+            format!("Selected {model_name} ({file_name}) — click Boot to auto-transplant.");
+        self.rebuild_command();
+        if !self.emu.is_live_any() {
+            self.refresh_framebuffer();
+        }
+    }
+
     pub fn select_preset(&mut self, model: &str) {
         if let Some(preset) = find_preset(model) {
             self.active_preset = preset.model.clone();
+            self.selected_bootable_fw = None;
             if !self.emu.is_live_any() {
                 self.showcase_live = false;
                 self.rom_focused = false;
@@ -895,6 +1231,7 @@ impl State {
     pub fn set_display_mode(&mut self, mode: DisplayMode) {
         self.showcase_live = false;
         self.rom_focused = false;
+        self.selected_bootable_fw = None;
         self.display_mode = mode;
         self.emu.set_display_mode(mode);
         self.boot_mode = match mode {
@@ -977,9 +1314,12 @@ impl State {
         self.last_poll_log_count = 0;
     }
 
-    /// Primary launch action: boots the active cached Android TouchWiz ROM, transplants a
-    /// selected firmware with `system.img` when `api10-base` exists, or falls back to live QEMU.
+    /// Primary launch action: boots the active cached Android TouchWiz ROM, starts async
+    /// auto-transplanting for a selected bootable SamFW firmware, or falls back to live QEMU.
     pub fn boot_touchwiz(&mut self) {
+        if self.preparing_firmware.is_some() {
+            return;
+        }
         if self.emu.is_running() || self.emu.is_live_any() {
             self.emu.stop();
         }
@@ -993,48 +1333,14 @@ impl State {
             return;
         }
 
-        // Path 2: If a selected firmware contains `system.img` and api10-base exists, prepare it.
+        // Path 2: If a selected firmware contains a bootable system partition, auto-transplant
+        // it asynchronously and boot once ready.
         if self.android_emu_available
-            && let Some(base_dir) = default_api10_base_dir()
-            && let Some(fw) = self.current_firmware().cloned()
-            && fw
-                .partitions
-                .iter()
-                .any(|p| p.kind == PartitionKind::System || p.name.eq_ignore_ascii_case("system.img"))
+            && let Some(fw) = self.current_firmware()
+            && fw.has_bootable_system_partition()
         {
-            let cfg = TransplantConfig {
-                firmware_path: fw.path.clone(),
-                base_dir: base_dir.clone(),
-                output_dir: default_rom_cache_dir(&fw.path),
-                lcd_density: 120,
-                system_size_mb: 280,
-                userdata_size_mb: 256,
-            };
-            match prepare_touchwiz_rom(&cfg) {
-                Ok(transplanted) => {
-                    let spec = AndroidRomSpec::from_transplanted(&transplanted, base_dir);
-                    if let Some(existing) = self
-                        .cached_roms
-                        .iter()
-                        .position(|r| r.output_dir == spec.output_dir)
-                    {
-                        self.active_rom = existing;
-                        self.cached_roms[existing] = spec.clone();
-                    } else {
-                        self.cached_roms.push(spec.clone());
-                        self.active_rom = self.cached_roms.len() - 1;
-                    }
-                    self.launch_android_rom(spec);
-                    return;
-                }
-                Err(err) => {
-                    self.emu.push_log(
-                        LogLevel::Warn,
-                        "android",
-                        format!("TouchWiz ROM preparation failed: {err} — falling back to QEMU"),
-                    );
-                }
-            }
+            self.start_prepare_and_boot_firmware(self.active_fw);
+            return;
         }
 
         // Path 3: Fall back cleanly to live ARM64 QEMU.

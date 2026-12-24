@@ -329,12 +329,14 @@ fn inspector_panel(s: &State, k: &Kit, preset: &DevicePreset) -> El {
     let active_rom = s.displayed_rom();
 
     // 1. TOUCHWIZ ROMS
+    let unprepared_fws = s.unprepared_bootable_firmwares();
+    let total_rom_entries = s.cached_roms.len() + unprepared_fws.len();
     let mut rom_rows = col().w_full().gap(2.0);
-    if s.cached_roms.is_empty() {
+    if total_rom_entries == 0 {
         rom_rows = rom_rows
             .gap(6.0)
             .child(
-                text("No TouchWiz ROMs found — drop prepared ROM folders into roms/ next to wizard.")
+                text("Drop a Samsung .tar.md5 / .zip firmware into firmware/ or next to wizard.")
                     .font(k.ty.text_xsmall)
                     .color(k.c.text_faint)
                     .wrap(),
@@ -380,6 +382,39 @@ fn inspector_panel(s: &State, k: &Kit, preset: &DevicePreset) -> El {
                     .build(k),
             );
         }
+
+        for (fw_idx, fw) in unprepared_fws {
+            let active = !s.rom_focused && s.selected_bootable_fw == Some(fw_idx);
+            let title = fw
+                .model_name
+                .clone()
+                .or_else(|| fw.model_code.clone())
+                .unwrap_or_else(|| fw.file_name.clone());
+            let desc = if let Some(code) = fw.model_code.as_deref() {
+                format!("{code} • {}", fw.format)
+            } else {
+                fw.file_name.clone()
+            };
+            let odin_badge = if active {
+                accent_badge(k, "ODIN", true)
+            } else {
+                Badge::new("ODIN")
+                    .variant(BadgeVariant::Subtle)
+                    .mono()
+                    .build(k)
+            };
+
+            rom_rows = rom_rows.child(
+                ListRow::new(title)
+                    .key(format!("fw-boot-row-{fw_idx}"))
+                    .description(desc)
+                    .control_size(ControlSize::Regular)
+                    .selected(active)
+                    .trailing_accessory(odin_badge)
+                    .on_press(move |s: &mut State| s.select_bootable_firmware(fw_idx))
+                    .build(k),
+            );
+        }
     }
 
     let rom_section = col()
@@ -394,7 +429,7 @@ fn inspector_panel(s: &State, k: &Kit, preset: &DevicePreset) -> El {
                 .justify_between()
                 .child(section_heading(k, "TOUCHWIZ ROMS"))
                 .child(
-                    text(format!("{}", s.cached_roms.len()))
+                    text(format!("{total_rom_entries}"))
                         .font(TextStyle::new(11.0, 500.0).mono().features("'tnum' 1"))
                         .color(k.c.text_faint)
                         .single_line(),
@@ -402,7 +437,7 @@ fn inspector_panel(s: &State, k: &Kit, preset: &DevicePreset) -> El {
         )
         .child(
             rom_rows
-                .max_h(228.0)
+                .max_h(168.0)
                 .scroll(ScrollSpec { stick_bottom: false }),
         );
 
@@ -416,8 +451,53 @@ fn inspector_panel(s: &State, k: &Kit, preset: &DevicePreset) -> El {
         hardware_preset_section(s, k, preset)
     };
 
-    // 3. SESSION (when live or ROM focused) or DISPLAY (Odin / Preset Preview mode)
-    let session_or_display_section = if s.is_showing_live() || active_rom.is_some() {
+    // 3. SESSION (when preparing, live, or ROM focused) or DISPLAY (Odin / Preset Preview mode)
+    let session_or_display_section = if let Some(prep) = &s.preparing_firmware {
+        col()
+            .w_full()
+            .px(18.0)
+            .py(11.0)
+            .gap(8.0)
+            .child(
+                row()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .child(section_heading(k, "SESSION"))
+                    .child(accent_badge(k, "PREPARING", true)),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .items_center()
+                    .gap(8.0)
+                    .child(status_dot(k.c.info.fg, 6.5))
+                    .child(
+                        text("Auto-Transplanting Firmware")
+                            .font(TextStyle::new(11.5, 520.0))
+                            .color(k.c.text_base)
+                            .single_line(),
+                    ),
+            )
+            .child(
+                col()
+                    .w_full()
+                    .gap(6.0)
+                    .child(telemetry_row(k, "Stage", prep.stage.clone()))
+                    .child(telemetry_row(k, "Target", prep.model_code.clone()))
+                    .child(telemetry_row(k, "Archive", prep.label.clone()))
+                    .child(telemetry_row(
+                        k,
+                        "Pipeline",
+                        "Extract • Unsparse • HAL".to_string(),
+                    ))
+                    .child(telemetry_row(
+                        k,
+                        "Status",
+                        "Running in background".to_string(),
+                    )),
+            )
+    } else if s.is_showing_live() || active_rom.is_some() {
         let is_live = s.is_showing_live();
         let is_android = s.is_showing_android();
         let api_level = active_rom
