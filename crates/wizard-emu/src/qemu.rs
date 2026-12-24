@@ -160,8 +160,23 @@ pub fn detect_qemu() -> QemuCapabilities {
     }
 }
 
+/// Suppresses console window creation for spawned subprocesses on Windows (`CREATE_NO_WINDOW`).
+#[inline]
+pub(crate) fn configure_hidden_command(cmd: &mut Command) {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = cmd;
+}
+
 fn probe_qemu_version(binary: &str) -> Option<String> {
-    let output = Command::new(binary).arg("--version").output().ok()?;
+    let mut cmd = Command::new(binary);
+    configure_hidden_command(&mut cmd);
+    let output = cmd.arg("--version").output().ok()?;
     if !output.status.success() {
         return None;
     }
@@ -852,6 +867,7 @@ impl EmuController {
         stop_flag: Arc<AtomicBool>,
     ) -> Result<(), EmuError> {
         let mut proc_cmd = Command::new(&spec.binary);
+        configure_hidden_command(&mut proc_cmd);
         proc_cmd
             .args(&spec.args)
             .stdin(Stdio::null())

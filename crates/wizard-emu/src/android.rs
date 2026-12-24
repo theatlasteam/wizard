@@ -21,7 +21,9 @@ use crate::framebuffer::Framebuffer;
 use crate::grpc_emu::{
     GrpcEmuClient, GrpcKeyEventType, GrpcPhoneOp, evdev_name_to_code, pick_free_grpc_port,
 };
-use crate::qemu::{BootMode, ConsoleLine, EmuError, LogLevel, QemuCommandSpec};
+use crate::qemu::{
+    BootMode, ConsoleLine, EmuError, LogLevel, QemuCommandSpec, configure_hidden_command,
+};
 use crate::qmp::{JsonValue, parse_json};
 
 /// Console ports safe for dynamic allocation (deliberately excludes `5560` and `5562`).
@@ -611,7 +613,19 @@ impl AndroidTouchWizVm {
         let vm_heap_mb = default_vm_heap_for_ram(ram_mb);
 
         let avd_name = format!("{}-{}", rom.avd_name(), console_port);
-        ensure_avd_files(&paths.avd_home, &rom, &avd_name, &gpu_mode, ram_mb, vm_heap_mb)?;
+        let mut startup_warnings = cleanup_corrupt_qcow2_overlays(&[
+            &rom.system_img,
+            &rom.userdata_img,
+            &rom.cache_img,
+        ]);
+        startup_warnings.extend(ensure_avd_files(
+            &paths.avd_home,
+            &rom,
+            &avd_name,
+            &gpu_mode,
+            ram_mb,
+            vm_heap_mb,
+        )?);
 
         ensure_adb_server()?;
 
@@ -653,6 +667,7 @@ impl AndroidTouchWizVm {
         let command_spec = build_android_command_spec(&binary_str, &args);
 
         let mut child_cmd = Command::new(&paths.emulator_bin);
+        configure_hidden_command(&mut child_cmd);
         child_cmd
             .args(&args)
             .env("ANDROID_AVD_HOME", &paths.avd_home)
@@ -705,6 +720,10 @@ impl AndroidTouchWizVm {
         let stop_flag = Arc::new(AtomicBool::new(false));
 
         let (input_tx, input_rx) = mpsc::channel::<InputCommand>();
+
+        for warn in startup_warnings {
+            push_log_line(&logs, started_at, LogLevel::Warn, "android", warn);
+        }
 
         push_log_line(
             &logs,
@@ -1018,7 +1037,9 @@ impl AndroidTouchWizVm {
                                         "android",
                                         format!("ADB online for {serial_clone} — attaching logcat"),
                                     );
-                                    match Command::new(&adb_bin)
+                                    let mut lc_cmd = Command::new(&adb_bin);
+                                    configure_hidden_command(&mut lc_cmd);
+                                    match lc_cmd
                                         .args(["-s", &serial_clone, "logcat", "-v", "time"])
                                         .stdin(Stdio::null())
                                         .stdout(Stdio::piped())
@@ -2434,6 +2455,86 @@ fn validate_rom_files(rom: &AndroidRomSpec) -> Result<(), EmuError> {
     Ok(())
 }
 
+/// Validates whether `path` has a plausible qcow2 header (`b"QFI\xfb"` magic and >= 72 bytes).
+fn is_valid_qcow2_file(path: &Path) -> bool {
+    use std::io::Read;
+    const QCOW2_MAGIC: &[u8; 4] = b"QFI\xfb";
+    const QCOW2_MIN_HEADER_LEN: u64 = 72;
+
+    let Ok(meta) = fs::metadata(path) else {
+        return true; // missing is fine
+    };
+    if !meta.is_file() {
+        return true;
+    }
+    if meta.len() < QCOW2_MIN_HEADER_LEN {
+        return false;
+    }
+    let Ok(mut file) = fs::File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 4];
+    file.read_exact(&mut magic).is_ok() && &magic == QCOW2_MAGIC
+}
+
+/// Removes any 0-byte, truncated, or invalid-magic sibling `<img_path>.qcow2` overlay files
+/// so a prior crash/SIGKILL can never prevent QEMU from booting cleanly.
+fn cleanup_corrupt_qcow2_overlays(image_paths: &[&Path]) -> Vec<String> {
+    let mut warnings = Vec::new();
+    for img in image_paths {
+        let mut qcow2_os = img.as_os_str().to_os_string();
+        qcow2_os.push(".qcow2");
+        let qcow2_path = PathBuf::from(qcow2_os);
+        if !qcow2_path.is_file() {
+            continue;
+        }
+        if !is_valid_qcow2_file(&qcow2_path) {
+            let size = fs::metadata(&qcow2_path).map(|m| m.len()).unwrap_or(0);
+            match fs::remove_file(&qcow2_path) {
+                Ok(()) => warnings.push(format!(
+                    "Removed corrupt/truncated qcow2 overlay ({size} bytes): {}",
+                    qcow2_path.display()
+                )),
+                Err(err) => warnings.push(format!(
+                    "Failed removing corrupt qcow2 overlay {} ({size} bytes): {err}",
+                    qcow2_path.display()
+                )),
+            }
+        }
+    }
+    warnings
+}
+
+/// Removes stale `*.lock` files and any corrupt `*.qcow2` overlays inside an unused AVD directory.
+fn cleanup_avd_dir(avd_dir: &Path) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let Ok(entries) = fs::read_dir(avd_dir) else {
+        return warnings;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let ext = path.extension().and_then(|e| e.to_str());
+        if ext.is_some_and(|e| e.eq_ignore_ascii_case("lock")) {
+            if fs::remove_file(&path).is_ok() {
+                warnings.push(format!("Removed stale AVD lock file: {}", path.display()));
+            }
+        } else if ext.is_some_and(|e| e.eq_ignore_ascii_case("qcow2")) && !is_valid_qcow2_file(&path)
+        {
+            let size = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+            if fs::remove_file(&path).is_ok() {
+                warnings.push(format!(
+                    "Removed corrupt AVD qcow2 overlay ({size} bytes): {}",
+                    path.display()
+                ));
+            }
+        }
+    }
+    warnings
+}
+
 fn ensure_avd_files(
     avd_home: &Path,
     rom: &AndroidRomSpec,
@@ -2441,9 +2542,10 @@ fn ensure_avd_files(
     gpu_mode: &str,
     ram_mb: u32,
     vm_heap_mb: u32,
-) -> Result<(), EmuError> {
+) -> Result<Vec<String>, EmuError> {
     let avd_dir = avd_home.join(format!("{avd_name}.avd"));
     fs::create_dir_all(&avd_dir).map_err(EmuError::Io)?;
+    let warnings = cleanup_avd_dir(&avd_dir);
 
     let api_level = rom.api_level();
     let ini_path = avd_home.join(format!("{avd_name}.ini"));
@@ -2501,7 +2603,7 @@ vm.heapSize={vm_heap_mb}\n",
         rom.model_code, rom.lcd_density, rom.lcd_height, rom.lcd_width
     );
     fs::write(avd_dir.join("config.ini"), cfg_content).map_err(EmuError::Io)?;
-    Ok(())
+    Ok(warnings)
 }
 
 fn pick_free_console_port() -> Result<u16, EmuError> {
@@ -2987,5 +3089,55 @@ mod tests {
         assert_eq!(detected.ld_library_path, expected_lib_path);
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn cleanup_corrupt_qcow2_and_stale_locks_keeps_valid_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "wizard-emu-qcow2-clean-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let sys_img = dir.join("system.img");
+        let data_img = dir.join("userdata.img");
+        let cache_img = dir.join("cache.img");
+        fs::write(&sys_img, b"raw").unwrap();
+        fs::write(&data_img, b"raw").unwrap();
+        fs::write(&cache_img, b"raw").unwrap();
+
+        // 0-byte userdata.img.qcow2 -> must be removed.
+        let data_qcow2 = dir.join("userdata.img.qcow2");
+        fs::write(&data_qcow2, b"").unwrap();
+
+        // Truncated/corrupt magic cache.img.qcow2 -> must be removed.
+        let cache_qcow2 = dir.join("cache.img.qcow2");
+        fs::write(&cache_qcow2, vec![b'B'; 128]).unwrap();
+
+        // Valid qcow2 header (>= 72 bytes starting with QFI\xfb) -> must stay!
+        let sys_qcow2 = dir.join("system.img.qcow2");
+        let mut valid_hdr = vec![0u8; 104];
+        valid_hdr[..4].copy_from_slice(b"QFI\xfb");
+        fs::write(&sys_qcow2, &valid_hdr).unwrap();
+
+        let warnings = cleanup_corrupt_qcow2_overlays(&[&sys_img, &data_img, &cache_img]);
+        assert_eq!(warnings.len(), 2);
+        assert!(!data_qcow2.exists());
+        assert!(!cache_qcow2.exists());
+        assert!(sys_qcow2.exists());
+
+        // Stale AVD lock file + corrupt AVD qcow2 -> both removed.
+        let lock_file = dir.join("multiinstance.lock");
+        fs::write(&lock_file, b"").unwrap();
+        let avd_bad_qcow2 = dir.join("extra.qcow2");
+        fs::write(&avd_bad_qcow2, b"bad").unwrap();
+        let avd_warnings = cleanup_avd_dir(&dir);
+        assert_eq!(avd_warnings.len(), 2);
+        assert!(!lock_file.exists());
+        assert!(!avd_bad_qcow2.exists());
+        assert!(sys_qcow2.exists());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

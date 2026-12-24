@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use crate::android::{bundled_runtime_roots, system_android_sdk_roots};
 use crate::framebuffer::Framebuffer;
-use crate::qemu::EmuError;
+use crate::qemu::{EmuError, configure_hidden_command};
 
 /// Default loopback address for the local ADB daemon server.
 pub const ADB_SERVER_ADDR: &str = "127.0.0.1:5037";
@@ -46,7 +46,9 @@ pub fn ensure_adb_server() -> Result<(), EmuError> {
     }
 
     let adb_bin = find_adb_binary();
-    let status = Command::new(&adb_bin)
+    let mut cmd = Command::new(&adb_bin);
+    configure_hidden_command(&mut cmd);
+    let status = cmd
         .arg("start-server")
         .stdin(Stdio::null())
         .stdout(Stdio::null())

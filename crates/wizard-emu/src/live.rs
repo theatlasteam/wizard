@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use crate::framebuffer::Framebuffer;
 use crate::presets::{Arch, DevicePreset};
-use crate::qemu::{ConsoleLine, EmuError, LogLevel, detect_qemu};
+use crate::qemu::{ConsoleLine, EmuError, LogLevel, configure_hidden_command, detect_qemu};
 use crate::qmp::QmpClient;
 use crate::vnc::VncClient;
 
@@ -214,7 +214,9 @@ impl LiveQemuVm {
         let qmp_port = pick_free_ephemeral_port(Some(vnc_port))?;
         let args = config.build_qemu_args(vnc_display, qmp_port);
 
-        let mut child = Command::new(&binary)
+        let mut child_cmd = Command::new(&binary);
+        configure_hidden_command(&mut child_cmd);
+        let mut child = child_cmd
             .args(&args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
