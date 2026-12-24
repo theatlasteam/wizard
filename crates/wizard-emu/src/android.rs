@@ -724,10 +724,15 @@ impl AndroidTouchWizVm {
 
         let mut child_cmd = Command::new(&paths.emulator_bin);
         configure_hidden_command(&mut child_cmd);
+        // The headless QEMU binary derives `emulator/lib64` and `emulator/lib/*.ini` from
+        // ANDROID_EMULATOR_LAUNCHER_DIR. Without it, renderer setup fails with
+        // "Invalid GLES library mode 'swiftshader'" / "<unknown-launcher-dir>".
+        let launcher_dir = paths.sdk_root.join("emulator");
         child_cmd
             .args(&args)
             .env("ANDROID_AVD_HOME", &paths.avd_home)
             .env("ANDROID_SDK_ROOT", &paths.sdk_root)
+            .env("ANDROID_EMULATOR_LAUNCHER_DIR", &launcher_dir)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
