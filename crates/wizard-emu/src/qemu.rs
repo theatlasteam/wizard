@@ -9,7 +9,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use thiserror::Error;
 
-use crate::android::{AndroidRomSpec, AndroidTouchWizConfig, AndroidTouchWizVm};
+use crate::android::{AndroidRomSpec, AndroidTouchWizConfig, AndroidTouchWizVm, FrameTransport};
 use crate::framebuffer::{DisplayMode, Framebuffer};
 use crate::live::{LiveQemuConfig, LiveQemuVm};
 use crate::presets::{Arch, DevicePreset, find_preset};
@@ -472,6 +472,7 @@ pub struct EmuController {
     live_vm: Option<Arc<LiveQemuVm>>,
     android_vm: Option<Arc<AndroidTouchWizVm>>,
     worker: Option<JoinHandle<()>>,
+    frame_waker: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl Default for EmuController {
@@ -490,6 +491,7 @@ impl EmuController {
             live_vm: None,
             android_vm: None,
             worker: None,
+            frame_waker: None,
         }
     }
 
@@ -559,7 +561,12 @@ impl EmuController {
         }
 
         let vm = match AndroidTouchWizVm::start(config) {
-            Ok(vm) => Arc::new(vm),
+            Ok(vm) => {
+                if let Some(ref waker) = self.frame_waker {
+                    vm.set_frame_waker(Arc::clone(waker));
+                }
+                Arc::new(vm)
+            }
             Err(err) => {
                 let mut st = self.lock_state();
                 st.push(LogLevel::Error, "android", err.to_string());
@@ -1078,12 +1085,48 @@ impl EmuController {
         self.android_vm.as_ref().map(|vm| vm.rom_spec().clone())
     }
 
+    /// Registers a wakeup callback invoked immediately whenever a live framebuffer arrives.
+    pub fn set_frame_waker(&mut self, waker: Arc<dyn Fn() + Send + Sync>) {
+        if let Some(vm) = &self.android_vm {
+            vm.set_frame_waker(Arc::clone(&waker));
+        }
+        self.frame_waker = Some(waker);
+    }
+
+    /// Returns the live measured FPS over the trailing 1-second window, if an Android VM is running.
+    pub fn live_fps(&self) -> Option<f32> {
+        self.android_vm.as_ref().map(|vm| vm.live_fps())
+    }
+
+    /// Returns the active framebuffer transport for the attached Android TouchWiz VM, if any.
+    pub fn android_frame_transport(&self) -> Option<FrameTransport> {
+        self.android_vm.as_ref().map(|vm| vm.frame_transport())
+    }
+
+    /// Returns the effective `-gpu <mode>` used by the attached Android TouchWiz VM, if any.
+    pub fn android_gpu_mode(&self) -> Option<String> {
+        self.android_vm
+            .as_ref()
+            .map(|vm| vm.gpu_mode().to_string())
+    }
+
     /// Returns the live `(frame_count, framebuffer)` snapshot if a live VM is running.
     pub fn live_framebuffer(&self) -> Option<(u64, Framebuffer)> {
         if let Some(vm) = &self.android_vm {
             return Some(vm.framebuffer());
         }
         self.live_vm.as_ref().map(|vm| vm.framebuffer())
+    }
+
+    /// Returns a zero-copy `(frame_count, width, height, Arc<[u8]>)` snapshot if a live VM is running.
+    pub fn live_framebuffer_shared(&self) -> Option<(u64, u32, u32, Arc<[u8]>)> {
+        if let Some(vm) = &self.android_vm {
+            return Some(vm.live_framebuffer_shared());
+        }
+        self.live_vm.as_ref().map(|vm| {
+            let (count, fb) = vm.framebuffer();
+            (count, fb.width, fb.height, Arc::from(fb.pixels))
+        })
     }
 
     /// Forwards a normalized touch/pointer event (`nx`, `ny` in `0.0..=1.0`) to the live VM.
@@ -1099,6 +1142,20 @@ impl EmuController {
         Ok(())
     }
 
+    /// Enqueues an atomic X11 keysym tap (`DOWN` -> `25ms` -> `UP`) on the live VM.
+    pub fn tap_key(&self, keysym: u32) -> Result<(), EmuError> {
+        if let Some(vm) = &self.android_vm {
+            return vm.tap_key(keysym);
+        }
+        let vm = self
+            .live_vm
+            .as_ref()
+            .ok_or_else(|| EmuError::QemuUnavailable("no live QEMU VM running".into()))?;
+        vm.send_key(keysym, true)?;
+        vm.send_key(keysym, false)?;
+        Ok(())
+    }
+
     /// Forwards an X11 keysym press/release event to the live VM.
     pub fn send_key(&self, keysym: u32, down: bool) -> Result<(), EmuError> {
         if let Some(vm) = &self.android_vm {
@@ -1110,6 +1167,33 @@ impl EmuController {
             .ok_or_else(|| EmuError::QemuUnavailable("no live QEMU VM running".into()))?;
         vm.send_key(keysym, down)?;
         Ok(())
+    }
+
+    /// Simulates an incoming GSM voice call on the live Android TouchWiz VM.
+    pub fn send_incoming_call(&self, number: &str) -> Result<(), EmuError> {
+        let vm = self
+            .android_vm
+            .as_ref()
+            .ok_or_else(|| EmuError::AndroidError("no live Android TouchWiz VM running".into()))?;
+        vm.send_incoming_call(number)
+    }
+
+    /// Cancels or hangs up an active GSM voice call on the live Android TouchWiz VM.
+    pub fn cancel_call(&self, number: &str) -> Result<(), EmuError> {
+        let vm = self
+            .android_vm
+            .as_ref()
+            .ok_or_else(|| EmuError::AndroidError("no live Android TouchWiz VM running".into()))?;
+        vm.cancel_call(number)
+    }
+
+    /// Simulates an incoming SMS message on the live Android TouchWiz VM.
+    pub fn send_sms(&self, sender: &str, message: &str) -> Result<(), EmuError> {
+        let vm = self
+            .android_vm
+            .as_ref()
+            .ok_or_else(|| EmuError::AndroidError("no live Android TouchWiz VM running".into()))?;
+        vm.send_sms(sender, message)
     }
 
     /// Queries the live VM runstate via QMP, if a live QEMU VM is running.

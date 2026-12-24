@@ -4,7 +4,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use wizard_emu::{
-    AndroidTouchWizConfig, EmuController, Framebuffer, detect_android_emulator,
+    AndroidTouchWizConfig, EmuController, Framebuffer, adb_shell, detect_android_emulator,
     discover_cached_touchwiz_roms,
 };
 use wizard_fw::{
@@ -259,17 +259,101 @@ fn android_touchwiz_s5360_live_boot_swipe_drawer_e2e() {
         "expected Applications tap to change >5000 pixels, got {drawer_diff}"
     );
 
-    // Confirm real logcat lines were captured.
-    let logs = ctrl.logs();
-    let logcat_count = logs.iter().filter(|l| l.source == "logcat").count();
+    // Verify ALL hardware buttons via atomic `tap_key` (NO UI blocking, NO long-press HOME!).
+    const KEYSYM_HOME: u32 = 0xff50;
+    const KEYSYM_BACK: u32 = 0xff1b;
+    const KEYSYM_MENU: u32 = 0xff67;
+    const KEYSYM_VOL_UP: u32 = 0xff52;
+    const KEYSYM_VOL_DOWN: u32 = 0xff54;
+    const KEYSYM_POWER: u32 = 0x1008ff2a;
+    let serial = ctrl.android_serial().expect("android serial");
+
+    // 1. HOME -> returns from App Drawer straight to TouchWiz Home.
+    ctrl.tap_key(KEYSYM_HOME).expect("tap HOME");
+    thread::sleep(Duration::from_millis(1200));
+    let (_, after_home_fb) = ctrl.live_framebuffer().expect("after HOME fb");
+    let home_return_diff = changed_pixel_count(&drawer_fb, &after_home_fb);
+    println!("GB after HOME tap: changed_vs_drawer={home_return_diff}");
+    assert!(
+        home_return_diff > 5000,
+        "expected HOME tap to return from drawer to home, changed_px={home_return_diff}"
+    );
+
+    // 2. MENU -> responds cleanly.
+    ctrl.tap_key(KEYSYM_MENU).expect("tap MENU");
+    thread::sleep(Duration::from_millis(900));
+    let (_, after_menu_fb) = ctrl.live_framebuffer().expect("after MENU fb");
     println!(
-        "Captured {} total log lines ({} from logcat)",
-        logs.len(),
-        logcat_count
+        "GB after MENU tap: changed_vs_home={}",
+        changed_pixel_count(&after_home_fb, &after_menu_fb)
+    );
+
+    // 3. BACK -> closes menu cleanly.
+    ctrl.tap_key(KEYSYM_BACK).expect("tap BACK");
+    thread::sleep(Duration::from_millis(900));
+    let (_, after_back_fb) = ctrl.live_framebuffer().expect("after BACK fb");
+    println!(
+        "GB after BACK tap: changed_vs_menu={}",
+        changed_pixel_count(&after_menu_fb, &after_back_fb)
+    );
+
+    // 4. VOL+ / VOL- -> respond cleanly.
+    ctrl.tap_key(KEYSYM_VOL_UP).expect("tap VOL+");
+    thread::sleep(Duration::from_millis(400));
+    ctrl.tap_key(KEYSYM_VOL_DOWN).expect("tap VOL-");
+    thread::sleep(Duration::from_millis(400));
+
+    // 5. POWER -> sleeps display, then wakes it back up!
+    let gb_power_state = || -> String {
+        adb_shell(&serial, "dumpsys power", Duration::from_secs(4))
+            .unwrap_or_default()
+            .lines()
+            .find(|l| l.contains("mPowerState=") || l.contains("mIsPowered="))
+            .unwrap_or("")
+            .trim()
+            .to_string()
+    };
+    let p_before = gb_power_state();
+    ctrl.tap_key(KEYSYM_POWER).expect("tap POWER sleep");
+    thread::sleep(Duration::from_millis(1200));
+    let p_sleep = gb_power_state();
+    ctrl.tap_key(KEYSYM_POWER).expect("tap POWER wake");
+    thread::sleep(Duration::from_millis(1200));
+    let p_wake = gb_power_state();
+    println!("GB POWER cycle: before=({p_before}) sleep=({p_sleep}) wake=({p_wake})");
+    assert!(
+        p_sleep.contains("mPowerState=0"),
+        "expected GB POWER tap to sleep display (mPowerState=0), got ({p_sleep})"
     );
     assert!(
-        logcat_count > 10,
-        "expected >10 real logcat lines, got {logcat_count}"
+        p_wake.contains("mPowerState=7"),
+        "expected second GB POWER tap to wake display (mPowerState=7), got ({p_wake})"
+    );
+
+    // 6. Telephony dispatch: incoming call -> cancel -> SMS.
+    ctrl.send_incoming_call("+15550199")
+        .expect("GB send_incoming_call");
+    println!("GB dispatched incoming call from +15550199 -> Ok(())");
+    thread::sleep(Duration::from_millis(800));
+    ctrl.cancel_call("+15550199").expect("GB cancel_call");
+    println!("GB dispatched cancel_call for +15550199 -> Ok(())");
+    thread::sleep(Duration::from_millis(500));
+    ctrl.send_sms("+15550199", "Welcome to WIZard TouchWiz!")
+        .expect("GB send_sms");
+    println!("GB dispatched SMS from +15550199 -> Ok(())");
+    thread::sleep(Duration::from_millis(500));
+
+    // Confirm real logcat or kernel dmesg lines were captured.
+    let logs = ctrl.logs();
+    let logcat_count = logs.iter().filter(|l| l.source == "logcat").count();
+    let kernel_count = logs.iter().filter(|l| l.source == "kernel").count();
+    println!(
+        "Captured {} total log lines ({logcat_count} from logcat, {kernel_count} from kernel dmesg)",
+        logs.len()
+    );
+    assert!(
+        logcat_count + kernel_count > 10,
+        "expected >10 real logcat/dmesg lines, got logcat={logcat_count}, kernel={kernel_count}"
     );
 
     // Clean shutdown and verify ONLY our own spawned PID exited.

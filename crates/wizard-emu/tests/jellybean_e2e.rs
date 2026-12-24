@@ -4,7 +4,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use wizard_emu::{
-    AndroidTouchWizConfig, EmuController, Framebuffer, detect_android_emulator,
+    AndroidTouchWizConfig, EmuController, FrameTransport, Framebuffer, detect_android_emulator,
     discover_cached_touchwiz_roms,
 };
 
@@ -194,7 +194,14 @@ fn jellybean_i9300_live_console_gpu_stream_e2e() {
         "expected non-black mean RGB, got {means:?}"
     );
 
-    // Measure sustained streaming FPS over 1.5s via persistent console PNG screenshots.
+    // Measure sustained streaming FPS over 1.5s via push-driven gRPC RGBA8888 stream.
+    let transport = ctrl.android_frame_transport();
+    println!("Active framebuffer transport: {transport:?}");
+    assert_eq!(
+        transport,
+        Some(FrameTransport::GrpcRgba),
+        "expected Jelly Bean (API 16) to stream via gRPC RGBA8888, got {transport:?}"
+    );
     let fps_t0 = Instant::now();
     let (fc_a, _) = ctrl.live_framebuffer().expect("fb snapshot A");
     thread::sleep(Duration::from_millis(1500));
@@ -202,8 +209,9 @@ fn jellybean_i9300_live_console_gpu_stream_e2e() {
     let frame_delta = fc_b.saturating_sub(fc_a);
     let fps = frame_delta as f64 / fps_t0.elapsed().as_secs_f64();
     println!(
-        "Live console GPU PNG stream FPS: {fps:.1} ({frame_delta} frames in {:.2}s)",
-        fps_t0.elapsed().as_secs_f32()
+        "Live gRPC RGBA8 stream FPS: {fps:.1} ({frame_delta} frames in {:.2}s, controller live_fps={:.1})",
+        fps_t0.elapsed().as_secs_f32(),
+        ctrl.live_fps().unwrap_or(0.0)
     );
     assert!(frame_delta > 0, "expected live frames to keep arriving during FPS probe");
 
@@ -236,6 +244,14 @@ fn jellybean_i9300_live_console_gpu_stream_e2e() {
     after_fb
         .write_ppm(&drawer_ppm)
         .expect("write e2e_jb_drawer.ppm");
+
+    // Confirm dmesg / boot progress logs were captured.
+    let logs = ctrl.logs();
+    println!("Captured {} total log lines", logs.len());
+    assert!(
+        !logs.is_empty(),
+        "expected non-empty dmesg / boot progress logs on Jelly Bean"
+    );
 
     // Clean shutdown and verify ONLY our own spawned PID exited.
     ctrl.stop();

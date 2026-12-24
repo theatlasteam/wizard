@@ -4,6 +4,7 @@ pub mod adb_fb;
 pub mod android;
 pub mod emu_console;
 pub mod framebuffer;
+pub mod grpc_emu;
 pub mod live;
 pub mod presets;
 pub mod qemu;
@@ -16,13 +17,19 @@ pub use adb_fb::{
 };
 pub use android::{
     AndroidEmulatorPaths, AndroidRomSpec, AndroidTouchWizConfig, AndroidTouchWizVm,
-    android_api_level_from_version, detect_android_emulator, discover_cached_touchwiz_roms,
+    FrameTransport, android_api_level_from_version, detect_android_emulator,
+    discover_cached_touchwiz_roms, effective_gpu_mode, has_host_gpu,
 };
 pub use emu_console::{
-    EmuConsoleClient, decode_png_to_framebuffer, format_key_cmd, format_touch_cmd,
-    x11_keysym_to_evdev,
+    EmuConsoleClient, decode_png_to_framebuffer, format_gsm_cmd, format_key_cmd, format_sms_cmd,
+    format_touch_cmd, x11_keysym_to_evdev,
 };
 pub use framebuffer::{DisplayMode, Framebuffer};
+pub use grpc_emu::{
+    GrpcEmuClient, GrpcImage, GrpcKeyEventType, GrpcPhoneOp, decode_phone_response,
+    encode_phone_call, encode_sms_message, evdev_name_to_code, flip_rgba_vertical_inplace,
+    pick_free_grpc_port, x11_keysym_to_evdev_code,
+};
 pub use live::{LiveQemuConfig, LiveQemuVm, default_guest_paths};
 pub use presets::{Arch, DevicePreset, all_presets, find_preset};
 pub use qemu::{

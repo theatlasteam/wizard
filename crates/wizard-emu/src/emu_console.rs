@@ -136,6 +136,34 @@ impl EmuConsoleClient {
         send_and_read_ok(&mut conn, &wire)
     }
 
+    /// Simulates an incoming GSM voice call from `number` via `gsm call <number>`.
+    pub fn gsm_call(&self, number: &str) -> Result<(), EmuError> {
+        let cmd = format_gsm_cmd("call", number)?;
+        let _ = self.send_raw(&cmd)?;
+        Ok(())
+    }
+
+    /// Accepts an active GSM call from `number` via `gsm accept <number>`.
+    pub fn gsm_accept(&self, number: &str) -> Result<(), EmuError> {
+        let cmd = format_gsm_cmd("accept", number)?;
+        let _ = self.send_raw(&cmd)?;
+        Ok(())
+    }
+
+    /// Cancels or disconnects a GSM call from `number` via `gsm cancel <number>`.
+    pub fn gsm_cancel(&self, number: &str) -> Result<(), EmuError> {
+        let cmd = format_gsm_cmd("cancel", number)?;
+        let _ = self.send_raw(&cmd)?;
+        Ok(())
+    }
+
+    /// Simulates an incoming SMS message from `sender` via `sms send <sender> <message>`.
+    pub fn send_sms(&self, sender: &str, message: &str) -> Result<(), EmuError> {
+        let cmd = format_sms_cmd(sender, message)?;
+        let _ = self.send_raw(&cmd)?;
+        Ok(())
+    }
+
     /// Requests a clean shutdown of the emulator instance via `kill`.
     pub fn kill(&self) -> Result<(), EmuError> {
         let mut conn = self
@@ -373,11 +401,56 @@ pub fn format_touch_cmd(x: i32, y: i32, pressed: bool) -> String {
 }
 
 /// Formats an emulator console `EV_KEY` + `EV_SYN` command.
+///
+/// Android Emulator Console expects numeric code `0` (`SYN_REPORT`) rather than the symbolic
+/// name `SYN_REPORT`, which otherwise fails with `KO: invalid event code in 'EV_SYN:SYN_REPORT:0'`.
 pub fn format_key_cmd(key_name: &str, down: bool) -> String {
     format!(
-        "event send EV_KEY:{key_name}:{} EV_SYN:SYN_REPORT:0\r\n",
+        "event send EV_KEY:{key_name}:{} EV_SYN:0:0\r\n",
         i32::from(down)
     )
+}
+
+/// Strips CR/LF and all whitespace from a console phone number token to prevent command injection.
+fn sanitize_phone_token(raw: &str, field: &str) -> Result<String, EmuError> {
+    let clean: String = raw
+        .chars()
+        .filter(|&c| c != '\r' && c != '\n' && !c.is_whitespace())
+        .collect();
+    if clean.is_empty() {
+        return Err(EmuError::AndroidError(format!(
+            "telephony {field} cannot be empty"
+        )));
+    }
+    Ok(clean)
+}
+
+/// Strips CR/LF from an SMS body and rejects empty messages to prevent command injection.
+fn sanitize_sms_body(raw: &str) -> Result<String, EmuError> {
+    let clean: String = raw
+        .chars()
+        .filter(|&c| c != '\r' && c != '\n')
+        .collect();
+    let trimmed = clean.trim();
+    if trimmed.is_empty() {
+        return Err(EmuError::AndroidError(
+            "telephony SMS message cannot be empty".into(),
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Formats an emulator console `gsm <action> <number>` command with injection sanitization.
+pub fn format_gsm_cmd(action: &str, number: &str) -> Result<String, EmuError> {
+    let clean_num = sanitize_phone_token(number, "number")?;
+    Ok(format!("gsm {action} {clean_num}\r\n"))
+}
+
+/// Formats an emulator console `sms send <sender> <message>` command with injection sanitization.
+pub fn format_sms_cmd(sender: &str, message: &str) -> Result<String, EmuError> {
+    let clean_sender = sanitize_phone_token(sender, "sender")?;
+    let clean_msg = sanitize_sms_body(message)?;
+    Ok(format!("sms send {clean_sender} {clean_msg}\r\n"))
 }
 
 /// Maps common X11 keysyms to Linux evdev key names accepted by the Android emulator console.
@@ -470,11 +543,11 @@ mod tests {
         assert_eq!(format_touch_cmd(12, 34, false), "event mouse 12 34 0 0\r\n");
         assert_eq!(
             format_key_cmd("KEY_HOME", true),
-            "event send EV_KEY:KEY_HOME:1 EV_SYN:SYN_REPORT:0\r\n"
+            "event send EV_KEY:KEY_HOME:1 EV_SYN:0:0\r\n"
         );
         assert_eq!(
             format_key_cmd("KEY_BACK", false),
-            "event send EV_KEY:KEY_BACK:0 EV_SYN:SYN_REPORT:0\r\n"
+            "event send EV_KEY:KEY_BACK:0 EV_SYN:0:0\r\n"
         );
     }
 
@@ -514,7 +587,7 @@ mod tests {
         assert!(cmds.iter().any(|c| c == "event mouse 100 150 0 1"));
         assert!(
             cmds.iter()
-                .any(|c| c == "event send EV_KEY:KEY_HOME:1 EV_SYN:SYN_REPORT:0")
+                .any(|c| c == "event send EV_KEY:KEY_HOME:1 EV_SYN:0:0")
         );
         assert_eq!(cmds.last().map(String::as_str), Some("kill"));
     }
@@ -713,5 +786,80 @@ mod tests {
         client.kill().unwrap();
         server.join().unwrap();
         let _ = fs::remove_file(&tmp_png);
+    }
+
+    #[test]
+    fn telephony_command_formatting_and_sanitization() {
+        assert_eq!(
+            format_gsm_cmd("call", "+15550199").unwrap(),
+            "gsm call +15550199\r\n"
+        );
+        assert_eq!(
+            format_gsm_cmd("accept", " +1 555-0199\r\nkill\n").unwrap(),
+            "gsm accept +1555-0199kill\r\n"
+        );
+        assert_eq!(
+            format_gsm_cmd("cancel", "5550199").unwrap(),
+            "gsm cancel 5550199\r\n"
+        );
+        assert_eq!(
+            format_sms_cmd("+15550199\r\n", "  Welcome to\r\n WIZard!\n").unwrap(),
+            "sms send +15550199 Welcome to WIZard!\r\n"
+        );
+
+        assert!(matches!(
+            format_gsm_cmd("call", "   \r\n\t "),
+            Err(EmuError::AndroidError(_))
+        ));
+        assert!(matches!(
+            format_sms_cmd("", "hello"),
+            Err(EmuError::AndroidError(_))
+        ));
+        assert!(matches!(
+            format_sms_cmd("+15550199", "  \r\n  "),
+            Err(EmuError::AndroidError(_))
+        ));
+    }
+
+    #[test]
+    fn mock_console_telephony_roundtrip() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock console");
+        let port = listener.local_addr().unwrap().port();
+
+        let server = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().expect("accept client");
+            sock.write_all(b"Android Console: mock\r\nOK\r\n").unwrap();
+            let mut reader = BufReader::new(sock.try_clone().unwrap());
+            let mut seen = Vec::new();
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap() > 0 {
+                let cmd = line.trim().to_string();
+                seen.push(cmd.clone());
+                sock.write_all(b"OK\r\n").unwrap();
+                if cmd == "kill" {
+                    break;
+                }
+                line.clear();
+            }
+            seen
+        });
+
+        let client = EmuConsoleClient::connect(port, Duration::from_secs(2)).expect("connect");
+        client.gsm_call("+15550199").unwrap();
+        client.gsm_accept("+15550199").unwrap();
+        client.gsm_cancel("+15550199").unwrap();
+        client
+            .send_sms("+15550199", "Welcome to WIZard\r\nTouchWiz!")
+            .unwrap();
+        client.kill().unwrap();
+
+        let cmds = server.join().expect("server join");
+        assert!(cmds.iter().any(|c| c == "gsm call +15550199"));
+        assert!(cmds.iter().any(|c| c == "gsm accept +15550199"));
+        assert!(cmds.iter().any(|c| c == "gsm cancel +15550199"));
+        assert!(
+            cmds.iter()
+                .any(|c| c == "sms send +15550199 Welcome to WIZardTouchWiz!")
+        );
     }
 }
