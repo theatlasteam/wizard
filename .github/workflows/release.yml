@@ -1,0 +1,289 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to create/update (e.g. v0.1.0)"
+        required: false
+        default: "v0.1.0"
+        type: string
+      prerelease:
+        description: "Mark the GitHub Release as a prerelease"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  # Override .cargo/config.toml's local target-dir (/home/atlas/.cache/wizard-target)
+  # so builds succeed cleanly on Linux, Windows, and macOS GitHub-hosted runners.
+  CARGO_TARGET_DIR: ${{ github.workspace }}/target
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  build:
+    name: Build (${{ matrix.asset_name }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    # Never let a single platform failure (e.g. macOS SDK/rune issues) block the release job.
+    continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            asset_name: wizard-linux-x86_64
+            archive: tar.gz
+            bin_ext: ""
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            asset_name: wizard-windows-x86_64
+            archive: zip
+            bin_ext: ".exe"
+          - os: macos-14
+            target: aarch64-apple-darwin
+            asset_name: wizard-macos-aarch64
+            archive: tar.gz
+            bin_ext: ""
+          - os: macos-14
+            target: x86_64-apple-darwin
+            asset_name: wizard-macos-x86_64
+            archive: tar.gz
+            bin_ext: ""
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.99.1
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo dependencies and build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libx11-dev \
+            libxcursor-dev \
+            libxi-dev \
+            libxrandr-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libwayland-dev \
+            libvulkan-dev \
+            libfontconfig1-dev \
+            libfreetype6-dev \
+            libasound2-dev \
+            libegl1-mesa-dev \
+            libgl1-mesa-dev
+
+      - name: Build release binary
+        run: cargo build --release --bin wizard --target ${{ matrix.target }}
+
+      - name: Package archive (tar.gz)
+        if: matrix.archive == 'tar.gz'
+        shell: bash
+        run: |
+          set -euo pipefail
+          stage="dist/${{ matrix.asset_name }}"
+          rm -rf "$stage"
+          mkdir -p "$stage/assets"
+          cp "${CARGO_TARGET_DIR}/${{ matrix.target }}/release/wizard${{ matrix.bin_ext }}" "$stage/"
+          chmod +x "$stage/wizard${{ matrix.bin_ext }}"
+          cp README.md LICENSE "$stage/"
+          cp assets/logo.svg "$stage/assets/"
+          tar -C dist -czf "dist/${{ matrix.asset_name }}.tar.gz" "${{ matrix.asset_name }}"
+          ls -lh "dist/${{ matrix.asset_name }}.tar.gz"
+
+      - name: Package archive (zip)
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $stage = Join-Path "dist" "${{ matrix.asset_name }}"
+          if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
+          New-Item -ItemType Directory -Force -Path (Join-Path $stage "assets") | Out-Null
+          $binPath = Join-Path $env:CARGO_TARGET_DIR "${{ matrix.target }}\release\wizard${{ matrix.bin_ext }}"
+          Copy-Item $binPath $stage
+          Copy-Item "README.md", "LICENSE" $stage
+          Copy-Item "assets\logo.svg" (Join-Path $stage "assets")
+          $zipPath = Join-Path "dist" "${{ matrix.asset_name }}.zip"
+          if (Test-Path $zipPath) { Remove-Item -Force $zipPath }
+          Compress-Archive -Path $stage -DestinationPath $zipPath -CompressionLevel Optimal
+          Get-Item $zipPath | Select-Object Name, Length
+
+      - name: Upload packaged artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.asset_name }}
+          path: dist/${{ matrix.asset_name }}.${{ matrix.archive }}
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    name: Publish GitHub Release
+    needs: [build]
+    if: always()
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Resolve release metadata
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_EVENT_NAME}" = "push" ]; then
+            tag="${GITHUB_REF_NAME}"
+            prerelease="false"
+            if [[ "$tag" == *-* ]]; then
+              prerelease="true"
+            fi
+          else
+            tag="${INPUT_TAG:-v0.1.0}"
+            if [ -z "$tag" ]; then
+              tag="v0.1.0"
+            fi
+            prerelease="${INPUT_PRERELEASE:-false}"
+          fi
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          echo "prerelease=${prerelease}" >> "$GITHUB_OUTPUT"
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          pattern: dist-*
+          merge-multiple: true
+          path: release-assets
+
+      - name: Generate checksums and release notes
+        env:
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+          shopt -s nullglob
+          archives=(release-assets/wizard-*)
+          if [ "${#archives[@]}" -eq 0 ]; then
+            echo "::error::All platform builds failed — no release archives were produced."
+            exit 1
+          fi
+
+          (
+            cd release-assets
+            sha256sum wizard-* > SHA256SUMS.txt
+          )
+
+          echo "=== Release assets ==="
+          ls -lh release-assets/
+          echo ""
+          echo "=== SHA256SUMS.txt ==="
+          cat release-assets/SHA256SUMS.txt
+
+          expected=(
+            "wizard-linux-x86_64.tar.gz|Linux (x86_64)"
+            "wizard-windows-x86_64.zip|Windows (x86_64)"
+            "wizard-macos-aarch64.tar.gz|macOS (Apple Silicon / aarch64)"
+            "wizard-macos-x86_64.tar.gz|macOS (Intel / x86_64)"
+          )
+
+          included_lines=()
+          missing_lines=()
+          for entry in "${expected[@]}"; do
+            file="${entry%%|*}"
+            label="${entry#*|}"
+            path="release-assets/${file}"
+            if [ -f "$path" ]; then
+              size=$(du -h "$path" | cut -f1)
+              included_lines+=("- \`${file}\` — ${label} (${size})")
+            else
+              missing_lines+=("- ${label} (\`${file}\`) — build failed or was skipped in this run")
+            fi
+          done
+
+          {
+            echo "## WIZard ${RELEASE_TAG}"
+            echo ""
+            echo "Native Rust + Rune Samsung Firmware Emulator & Inspector."
+            echo ""
+            echo "### Included Downloads"
+            for line in "${included_lines[@]}"; do
+              echo "$line"
+            done
+            echo "- \`SHA256SUMS.txt\` — SHA-256 checksums for all archives"
+            if [ "${#missing_lines[@]}" -gt 0 ]; then
+              echo ""
+              echo "### Unavailable Platforms (this run)"
+              echo "The following platform targets did not produce an artifact in this workflow run:"
+              for line in "${missing_lines[@]}"; do
+                echo "$line"
+              done
+            fi
+            echo ""
+            echo "### Quick Start"
+            echo "1. Download and extract the archive for your platform."
+            echo "2. Run \`./wizard\` (Linux/macOS) or \`wizard.exe\` (Windows)."
+            echo "3. See \`README.md\` inside the archive (or in the repository) for full usage instructions."
+            echo ""
+            echo "### Verify Checksums"
+            echo "\`\`\`sh"
+            echo "sha256sum -c SHA256SUMS.txt"
+            echo "\`\`\`"
+          } > release-notes.md
+
+          cat release-notes.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+          PRERELEASE: ${{ steps.meta.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          files=(release-assets/*)
+          title="WIZard ${RELEASE_TAG}"
+
+          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+            echo "Release ${RELEASE_TAG} already exists; uploading assets and updating notes..."
+            gh release upload "${RELEASE_TAG}" "${files[@]}" --clobber
+            edit_args=(--title "$title" --notes-file release-notes.md)
+            if [ "${PRERELEASE}" = "true" ]; then
+              edit_args+=(--prerelease)
+            else
+              edit_args+=(--prerelease=false)
+            fi
+            gh release edit "${RELEASE_TAG}" "${edit_args[@]}"
+          else
+            echo "Creating release ${RELEASE_TAG}..."
+            create_args=(--title "$title" --notes-file release-notes.md)
+            if [ "${GITHUB_EVENT_NAME}" != "push" ]; then
+              create_args+=(--target "${GITHUB_SHA}")
+            fi
+            if [ "${PRERELEASE}" = "true" ]; then
+              create_args+=(--prerelease)
+            fi
+            gh release create "${RELEASE_TAG}" "${files[@]}" "${create_args[@]}"
+          fi
