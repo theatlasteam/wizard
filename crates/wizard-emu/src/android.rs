@@ -426,6 +426,10 @@ impl AndroidTouchWizVm {
             "-gpu".to_string(),
             gpu_mode.clone(),
         ];
+        if rom.api_level() >= 19 {
+            args.push("-selinux".to_string());
+            args.push("permissive".to_string());
+        }
         args.extend(config.extra_args.iter().cloned());
 
         let binary_str = paths.emulator_bin.to_string_lossy().into_owned();
