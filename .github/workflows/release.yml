@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to create/update (e.g. v0.1.0)"
+        description: "Release tag to create/update (e.g. v0.2.0)"
         required: false
-        default: "v0.1.0"
+        default: "v0.2.0"
         type: string
       prerelease:
         description: "Mark the GitHub Release as a prerelease"
@@ -43,21 +43,45 @@ jobs:
             asset_name: wizard-linux-x86_64
             archive: tar.gz
             bin_ext: ""
+            emu_os: linux
+            emu_arch: x64
+            pt_os: linux
+            qemu_subdir: linux-x86_64
+            qemu_bin: qemu-system-armel-headless
+            smoke_test: true
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             asset_name: wizard-windows-x86_64
             archive: zip
             bin_ext: ".exe"
+            emu_os: windows
+            emu_arch: x64
+            pt_os: windows
+            qemu_subdir: windows-x86_64
+            qemu_bin: qemu-system-armel-headless.exe
+            smoke_test: true
           - os: macos-latest
             target: aarch64-apple-darwin
             asset_name: wizard-macos-aarch64
             archive: tar.gz
             bin_ext: ""
+            emu_os: macosx
+            emu_arch: aarch64
+            pt_os: darwin
+            qemu_subdir: darwin-aarch64
+            qemu_bin: qemu-system-armel-headless
+            smoke_test: true
           - os: macos-latest
             target: x86_64-apple-darwin
             asset_name: wizard-macos-x86_64
             archive: tar.gz
             bin_ext: ""
+            emu_os: macosx
+            emu_arch: x64
+            pt_os: darwin
+            qemu_subdir: darwin-x86_64
+            qemu_bin: qemu-system-armel-headless
+            smoke_test: false
 
     steps:
       - name: Checkout repository
@@ -97,13 +121,55 @@ jobs:
       - name: Build release binary
         run: cargo build --release --bin wizard --target ${{ matrix.target }}
 
+      - name: Set up Python 3
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Bundle stripped emulator & ADB runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+          python scripts/bundle_runtime.py \
+            --out-dir "dist/${{ matrix.asset_name }}/runtime" \
+            --emu-os "${{ matrix.emu_os }}" \
+            --emu-arch "${{ matrix.emu_arch }}" \
+            --pt-os "${{ matrix.pt_os }}" \
+            --qemu-subdir "${{ matrix.qemu_subdir }}" \
+            --qemu-bin "${{ matrix.qemu_bin }}"
+
+      - name: Smoke-test bundled runtime (Unix)
+        if: matrix.smoke_test == true && runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          rt="$(pwd)/dist/${{ matrix.asset_name }}/runtime"
+          lib_path="$rt/emulator/lib64:$rt/emulator/lib64/gles_swiftshader"
+          if [ "${{ runner.os }}" = "macOS" ]; then
+            DYLD_LIBRARY_PATH="$lib_path" "$rt/emulator/qemu/${{ matrix.qemu_subdir }}/${{ matrix.qemu_bin }}" -version
+          else
+            LD_LIBRARY_PATH="$lib_path" "$rt/emulator/qemu/${{ matrix.qemu_subdir }}/${{ matrix.qemu_bin }}" -version
+          fi
+          "$rt/platform-tools/adb" version
+
+      - name: Smoke-test bundled runtime (Windows)
+        if: matrix.smoke_test == true && runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $rt = Join-Path (Get-Location) "dist\${{ matrix.asset_name }}\runtime"
+          $lib64 = Join-Path $rt "emulator\lib64"
+          $swift = Join-Path $lib64 "gles_swiftshader"
+          $env:PATH = "$lib64;$swift;$env:PATH"
+          & (Join-Path $rt "emulator\qemu\${{ matrix.qemu_subdir }}\${{ matrix.qemu_bin }}") -version
+          & (Join-Path $rt "platform-tools\adb.exe") version
+
       - name: Package archive (tar.gz)
         if: matrix.archive == 'tar.gz'
         shell: bash
         run: |
           set -euo pipefail
           stage="dist/${{ matrix.asset_name }}"
-          rm -rf "$stage"
           mkdir -p "$stage/assets"
           cp "${CARGO_TARGET_DIR}/${{ matrix.target }}/release/wizard${{ matrix.bin_ext }}" "$stage/"
           chmod +x "$stage/wizard${{ matrix.bin_ext }}"
@@ -118,7 +184,6 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           $stage = Join-Path "dist" "${{ matrix.asset_name }}"
-          if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
           New-Item -ItemType Directory -Force -Path (Join-Path $stage "assets") | Out-Null
           $binPath = Join-Path $env:CARGO_TARGET_DIR "${{ matrix.target }}\release\wizard${{ matrix.bin_ext }}"
           Copy-Item $binPath $stage
@@ -241,10 +306,18 @@ jobs:
               done
             fi
             echo ""
+            echo "### Self-Contained Runtime"
+            echo "Every release archive bundles a stripped portable \`runtime/\` directory containing:"
+            echo "- \`qemu-system-armel-headless\` (+ SwiftShader GLES software renderer & \`lib/\` configs)"
+            echo "- \`adb\` (Android Platform Tools)"
+            echo ""
+            echo "No Android Studio or separate Android SDK install is required. **Proprietary Samsung ROMs are NOT included** — bring your own Odin \`.tar.md5\` / \`.zip\` firmware."
+            echo ""
             echo "### Quick Start"
             echo "1. Download and extract the archive for your platform."
-            echo "2. Run \`./wizard\` (Linux/macOS) or \`wizard.exe\` (Windows)."
-            echo "3. See \`README.md\` inside the archive (or in the repository) for full usage instructions."
+            echo "2. Keep the \`runtime/\` folder next to \`wizard\` / \`wizard.exe\` (auto-detected)."
+            echo "3. Run \`./wizard\` (Linux/macOS) or \`wizard.exe\` (Windows)."
+            echo "4. See \`README.md\` inside the archive (or in the repository) for full usage instructions."
             echo ""
             echo "### Verify Checksums"
             echo "\`\`\`sh"

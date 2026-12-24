@@ -149,10 +149,27 @@ Getting untouched stock Samsung firmware from 2011–2014 to boot cleanly on a m
 
 ## Quick Start
 
-### Prerequisites
+### Prebuilt Release Archives (Self-Contained)
+
+Every GitHub Release archive ships with a stripped portable `runtime/` folder next to the `wizard` executable:
+
+- **`runtime/emulator/`** — `qemu-system-armel-headless` (`.exe`), **SwiftShader GLES** software renderer, and required `lib/` configs
+- **`runtime/platform-tools/`** — **`adb`** (`.exe`)
+
+WIZard auto-detects `<exe_dir>/runtime/` (as well as `<exe_dir>/../runtime/` and `./runtime/`) before falling back to `ANDROID_SDK_ROOT` / `ANDROID_HOME` or standard OS SDK paths — **no Android Studio or separate Android SDK install required.**
+
+1. Download and extract the archive for your platform from [GitHub Releases](https://github.com/theatlasteam/wizard/releases).
+2. Keep the `runtime/` directory alongside `wizard` / `wizard.exe`.
+3. Launch `./wizard` (Linux/macOS) or `wizard.exe` (Windows) and load your own Odin firmware.
+
+> **Note:** Proprietary Samsung ROMs are **not** included in release archives — bring your own Odin `.tar.md5` / `.zip` firmware.
+
+### Building from Source
+
+#### Prerequisites
 
 - **Rust `1.99.1`** (pinned in [`rust-toolchain.toml`](rust-toolchain.toml) with `clippy` and `rustfmt`)
-- **Android SDK Emulator** (`qemu-system-armel-headless` / `emulator`) and **`adb`**
+- **Android SDK Emulator** (`qemu-system-armel-headless` / `emulator`) and **`adb`** (or a portable `runtime/` folder next to the binary)
 - **`mtools`** &amp; **`e2fsprogs`** (for RFS/ext4 image extraction and transplanting)
 - Your own Samsung Odin firmware archives (`.tar.md5` / `.zip`)
 
