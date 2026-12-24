@@ -170,7 +170,21 @@ jobs:
         run: |
           set -euo pipefail
           stage="dist/${{ matrix.asset_name }}"
-          mkdir -p "$stage/assets"
+          mkdir -p "$stage/assets" "$stage/roms" "$stage/firmware"
+          cat > "$stage/roms/README.txt" << 'EOF'
+          WIZard TouchWiz ROMs Folder
+          ===========================
+          Drop prepared TouchWiz ROM directories (containing transplant_meta.json and images)
+          into this roms/ folder, or directly alongside the wizard executable.
+          WIZard auto-discovers them on launch and when clicking Rescan.
+          EOF
+          cat > "$stage/firmware/README.txt" << 'EOF'
+          WIZard Samsung Odin Firmware Folder
+          ===================================
+          Drop Samsung Odin .tar, .tar.md5, or .zip firmware archives
+          into this firmware/ folder, into roms/, or directly alongside the wizard executable.
+          WIZard auto-discovers them on launch and when clicking Rescan.
+          EOF
           cp "${CARGO_TARGET_DIR}/${{ matrix.target }}/release/wizard${{ matrix.bin_ext }}" "$stage/"
           chmod +x "$stage/wizard${{ matrix.bin_ext }}"
           cp README.md LICENSE "$stage/"
@@ -184,7 +198,21 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           $stage = Join-Path "dist" "${{ matrix.asset_name }}"
-          New-Item -ItemType Directory -Force -Path (Join-Path $stage "assets") | Out-Null
+          New-Item -ItemType Directory -Force -Path (Join-Path $stage "assets"), (Join-Path $stage "roms"), (Join-Path $stage "firmware") | Out-Null
+          @(
+            "WIZard TouchWiz ROMs Folder"
+            "==========================="
+            "Drop prepared TouchWiz ROM directories (containing transplant_meta.json and images)"
+            "into this roms/ folder, or directly alongside wizard.exe."
+            "WIZard auto-discovers them on launch and when clicking Rescan."
+          ) | Set-Content -Path (Join-Path $stage "roms\README.txt") -Encoding UTF8
+          @(
+            "WIZard Samsung Odin Firmware Folder"
+            "==================================="
+            "Drop Samsung Odin .tar, .tar.md5, or .zip firmware archives"
+            "into this firmware/ folder, into roms/, or directly alongside wizard.exe."
+            "WIZard auto-discovers them on launch and when clicking Rescan."
+          ) | Set-Content -Path (Join-Path $stage "firmware\README.txt") -Encoding UTF8
           $binPath = Join-Path $env:CARGO_TARGET_DIR "${{ matrix.target }}\release\wizard${{ matrix.bin_ext }}"
           Copy-Item $binPath $stage
           Copy-Item "README.md", "LICENSE" $stage
@@ -315,7 +343,13 @@ jobs:
             echo ""
             echo "### Quick Start"
             echo "1. Download and extract the archive for your platform."
-            echo "2. Keep the \`runtime/\` folder next to \`wizard\` / \`wizard.exe\` (auto-detected)."
+            echo "2. Keep this portable folder layout next to \`wizard\` / \`wizard.exe\`:"
+            echo "   \`\`\`text"
+            echo "   wizard(.exe)     # WIZard Studio binary"
+            echo "   runtime/         # Bundled QEMU ARMel + SwiftShader + ADB (auto-detected)"
+            echo "   roms/            # Drop prepared TouchWiz ROM folders here (or beside wizard)"
+            echo "   firmware/        # Drop Odin .tar / .tar.md5 / .zip files here (or in roms/ or beside wizard)"
+            echo "   \`\`\`"
             echo "3. Run \`./wizard\` (Linux/macOS) or \`wizard.exe\` (Windows)."
             echo "4. See \`README.md\` inside the archive (or in the repository) for full usage instructions."
             echo ""

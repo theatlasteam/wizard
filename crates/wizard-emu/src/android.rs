@@ -428,26 +428,76 @@ impl AndroidRomSpec {
     }
 }
 
-/// Scans `/home/atlas/.cache/wizard-android/roms/*/` (and `$HOME/.cache/wizard-android/roms/*/`)
-/// for valid transplanted TouchWiz ROM directories containing `transplant_meta.json` and images.
-pub fn discover_cached_touchwiz_roms() -> Vec<AndroidRomSpec> {
-    let mut roots = vec![PathBuf::from("/home/atlas/.cache/wizard-android/roms")];
-    if let Some(home) = std::env::var_os("HOME") {
-        let candidate = PathBuf::from(home).join(".cache/wizard-android/roms");
-        if !roots.contains(&candidate) {
-            roots.push(candidate);
+/// Returns the cross-platform OS cache root directory used for WIZard Android data:
+/// - Windows: `%LOCALAPPDATA%\wizard-android` (falling back to `%USERPROFILE%\.cache\wizard-android`)
+/// - macOS: `~/Library/Caches/wizard-android`
+/// - Linux: `/home/atlas/.cache/wizard-android` if present, otherwise `$HOME/.cache/wizard-android`
+pub fn default_cache_root_dir() -> PathBuf {
+    default_android_cache_root()
+}
+
+/// Returns candidate TouchWiz ROM search directories in strict priority order, deduplicated:
+/// 1. `<exe_dir>/roms`
+/// 2. `<exe_dir>`
+/// 3. `<exe_dir>/../roms`
+/// 4. `<cwd>/roms`
+/// 5. `default_cache_root_dir().join("roms")`
+/// 6. On Linux only: `/home/atlas/.cache/wizard-android/roms` fallback if not already listed.
+pub fn rom_search_dirs() -> Vec<PathBuf> {
+    let exe = std::env::current_exe().ok();
+    let cwd = std::env::current_dir().ok();
+    let cache_root = default_android_cache_root();
+    rom_search_dirs_from(exe.as_deref(), cwd.as_deref(), &cache_root)
+}
+
+fn rom_search_dirs_from(
+    exe_path: Option<&Path>,
+    cwd: Option<&Path>,
+    cache_root: &Path,
+) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    let mut push_unique = |path: PathBuf| {
+        if !path.as_os_str().is_empty() && !roots.contains(&path) {
+            roots.push(path);
+        }
+    };
+
+    if let Some(exe_dir) = exe_path.and_then(Path::parent) {
+        push_unique(exe_dir.join("roms"));
+        push_unique(exe_dir.to_path_buf());
+        if let Some(parent_dir) = exe_dir.parent() {
+            push_unique(parent_dir.join("roms"));
         }
     }
+    if let Some(cwd_dir) = cwd {
+        push_unique(cwd_dir.join("roms"));
+    } else {
+        push_unique(PathBuf::from("roms"));
+    }
+    push_unique(cache_root.join("roms"));
 
+    #[cfg(target_os = "linux")]
+    push_unique(PathBuf::from("/home/atlas/.cache/wizard-android/roms"));
+
+    roots
+}
+
+/// Scans the given root directories (one level deep) for valid transplanted TouchWiz ROM
+/// directories containing `transplant_meta.json` and images, deduplicating by canonical path.
+pub(crate) fn discover_touchwiz_roms_in_dirs(roots: &[PathBuf]) -> Vec<AndroidRomSpec> {
     let mut seen_dirs = BTreeSet::new();
     let mut specs = Vec::new();
     for root in roots {
-        let Ok(entries) = fs::read_dir(&root) else {
+        let Ok(entries) = fs::read_dir(root) else {
             continue;
         };
         for entry in entries.flatten() {
             let path = entry.path();
-            if !path.is_dir() || !seen_dirs.insert(path.clone()) {
+            if !path.is_dir() {
+                continue;
+            }
+            let dedup_key = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+            if !seen_dirs.insert(dedup_key) {
                 continue;
             }
             if !path.join("transplant_meta.json").is_file() {
@@ -466,6 +516,12 @@ pub fn discover_cached_touchwiz_roms() -> Vec<AndroidRomSpec> {
             .then_with(|| a.output_dir.cmp(&b.output_dir))
     });
     specs
+}
+
+/// Scans [`rom_search_dirs()`] for valid transplanted TouchWiz ROM directories containing
+/// `transplant_meta.json` and images, deduplicating overlapping directories cleanly.
+pub fn discover_cached_touchwiz_roms() -> Vec<AndroidRomSpec> {
+    discover_touchwiz_roms_in_dirs(&rom_search_dirs())
 }
 
 /// Launch configuration for [`AndroidTouchWizVm`].
@@ -3139,5 +3195,80 @@ mod tests {
         assert!(sys_qcow2.exists());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn write_stub_rom(dir: &Path, model_code: &str, model_name: &str, android_version: &str) {
+        fs::create_dir_all(dir).unwrap();
+        for name in ["kernel-ranchu", "ramdisk.img", "system.img", "userdata.img", "cache.img"] {
+            fs::write(dir.join(name), b"stub").unwrap();
+        }
+        fs::write(
+            dir.join("transplant_meta.json"),
+            format!(
+                r#"{{
+                    "model_code": "{model_code}",
+                    "model_name": "{model_name}",
+                    "android_version": "{android_version}",
+                    "lcd_width": 480,
+                    "lcd_height": 800,
+                    "lcd_density": 240
+                }}"#
+            ),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn rom_search_dirs_priority_and_dedup() {
+        let exe = Path::new("/opt/wizard/bin/wizard");
+        let cwd = Path::new("/home/user/work");
+        let cache = Path::new("/home/user/.cache/wizard-android");
+        let dirs = rom_search_dirs_from(Some(exe), Some(cwd), cache);
+
+        assert_eq!(dirs[0], PathBuf::from("/opt/wizard/bin/roms"));
+        assert_eq!(dirs[1], PathBuf::from("/opt/wizard/bin"));
+        assert_eq!(dirs[2], PathBuf::from("/opt/wizard/roms"));
+        assert_eq!(dirs[3], PathBuf::from("/home/user/work/roms"));
+        assert_eq!(dirs[4], PathBuf::from("/home/user/.cache/wizard-android/roms"));
+
+        let same_cwd = Path::new("/opt/wizard/bin");
+        let deduped = rom_search_dirs_from(Some(exe), Some(same_cwd), cache);
+        assert_eq!(
+            deduped.iter().filter(|p| *p == Path::new("/opt/wizard/bin/roms")).count(),
+            1
+        );
+    }
+
+    #[test]
+    fn discover_touchwiz_roms_finds_nested_and_flat_and_dedups() {
+        let base = std::env::temp_dir().join(format!(
+            "wizard-emu-rom-discover-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let roms_subdir = base.join("roms");
+        write_stub_rom(&roms_subdir.join("sm-g355h"), "SM-G355H", "Galaxy Core 2", "4.4.2");
+        write_stub_rom(&base.join("gt-s5360"), "GT-S5360", "Galaxy Y", "2.3.6");
+        // Non-ROM sibling folder must be skipped cleanly.
+        fs::create_dir_all(base.join("firmware")).unwrap();
+        fs::create_dir_all(base.join("runtime")).unwrap();
+
+        let fake_exe = base.join("wizard");
+        let cache_root = base.join("cache");
+        let roots = rom_search_dirs_from(Some(&fake_exe), Some(&base), &cache_root);
+        let mut scan_roots = vec![roms_subdir.clone(), base.clone()];
+        // Include overlapping/duplicate roots and a parent-dot path resolving to the same directory.
+        scan_roots.push(roms_subdir.clone());
+        scan_roots.push(base.join("roms").join(".."));
+        scan_roots.push(roots[0].clone());
+
+        let found = discover_touchwiz_roms_in_dirs(&scan_roots);
+        assert_eq!(found.len(), 2, "expected 2 unique ROMs, got {found:?}");
+        assert_eq!(found[0].model_code, "SM-G355H");
+        assert_eq!(found[0].api_level(), 19);
+        assert_eq!(found[1].model_code, "GT-S5360");
+        assert_eq!(found[1].api_level(), 10);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

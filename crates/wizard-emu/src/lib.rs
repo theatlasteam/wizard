@@ -17,8 +17,9 @@ pub use adb_fb::{
 };
 pub use android::{
     AndroidEmulatorPaths, AndroidRomSpec, AndroidTouchWizConfig, AndroidTouchWizVm,
-    FrameTransport, android_api_level_from_version, detect_android_emulator,
-    discover_cached_touchwiz_roms, effective_gpu_mode, has_host_gpu,
+    FrameTransport, android_api_level_from_version, default_cache_root_dir,
+    detect_android_emulator, discover_cached_touchwiz_roms, effective_gpu_mode, has_host_gpu,
+    rom_search_dirs,
 };
 pub use emu_console::{
     EmuConsoleClient, decode_png_to_framebuffer, format_gsm_cmd, format_key_cmd, format_sms_cmd,

@@ -1,5 +1,8 @@
 use rune::{Color, Cursor, El, ScrollSpec, TextStyle, col, el, row, text};
-use rune_kit::{Badge, BadgeVariant, Divider, Kit, SegmentedControl, SegmentedMetrics};
+use rune_kit::{
+    Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Divider, Kit, SegmentedControl,
+    SegmentedMetrics,
+};
 use wizard_fw::{FirmwarePackage, Md5Status, PartitionInfo};
 
 use crate::format::{
@@ -16,16 +19,26 @@ pub fn view(s: &State, k: &Kit) -> El {
             .w_full()
             .h_full()
             .center()
-            .gap(6.0)
+            .gap(8.0)
             .child(
                 text("No Firmware Package Loaded")
                     .font(k.ty.body_medium)
                     .color(k.c.text_base),
             )
             .child(
-                text("Place Samsung Odin .tar.md5, .tar, or .zip packages in /mnt/Files/wizard/testdata/")
+                text("Drop Samsung Odin .tar.md5, .tar, or .zip packages into firmware/ or roms/ next to the wizard executable.")
                     .font(k.ty.text_xsmall)
                     .color(k.c.text_muted),
+            )
+            .child(
+                el().pt(4.0).child(
+                    Button::new("Rescan")
+                        .variant(ButtonVariant::Neutral)
+                        .control_size(ControlSize::Regular)
+                        .on_press(|s: &mut State| s.rescan_library())
+                        .build(k)
+                        .key("insp-rescan-btn"),
+                ),
             );
     };
 

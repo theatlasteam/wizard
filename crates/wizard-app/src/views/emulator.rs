@@ -331,11 +331,26 @@ fn inspector_panel(s: &State, k: &Kit, preset: &DevicePreset) -> El {
     // 1. TOUCHWIZ ROMS
     let mut rom_rows = col().w_full().gap(2.0);
     if s.cached_roms.is_empty() {
-        rom_rows = rom_rows.child(
-            text("No cached TouchWiz ROMs found")
-                .font(k.ty.text_xsmall)
-                .color(k.c.text_faint),
-        );
+        rom_rows = rom_rows
+            .gap(6.0)
+            .child(
+                text("No TouchWiz ROMs found — drop prepared ROM folders into roms/ next to wizard.")
+                    .font(k.ty.text_xsmall)
+                    .color(k.c.text_faint)
+                    .wrap(),
+            )
+            .child(
+                row().child(
+                    Button::new("Rescan")
+                        .variant(ButtonVariant::GhostMuted)
+                        .control_size(ControlSize::Regular)
+                        .on_press(|s: &mut State| s.rescan_library())
+                        .build(k)
+                        .key("emu-rescan-btn")
+                        .border(1.0, k.c.border_muted)
+                        .radius(k.radius.md),
+                ),
+            );
     } else {
         for (idx, rom) in s.cached_roms.iter().enumerate() {
             let active = s.rom_focused && idx == s.active_rom;

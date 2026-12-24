@@ -151,16 +151,25 @@ Getting untouched stock Samsung firmware from 2011–2014 to boot cleanly on a m
 
 ### Prebuilt Release Archives (Self-Contained)
 
-Every GitHub Release archive ships with a stripped portable `runtime/` folder next to the `wizard` executable:
+Every GitHub Release archive ships with a portable folder layout right next to the `wizard` executable:
 
-- **`runtime/emulator/`** — `qemu-system-armel-headless` (`.exe`), **SwiftShader GLES** software renderer, and required `lib/` configs
-- **`runtime/platform-tools/`** — **`adb`** (`.exe`)
+```text
+wizard(.exe)     # WIZard Studio binary
+runtime/         # Bundled qemu-system-armel-headless(.exe), SwiftShader GLES, lib/ configs, and adb(.exe)
+roms/            # Drop prepared TouchWiz ROM directories here (auto-discovered)
+firmware/        # Drop Samsung Odin .tar / .tar.md5 / .zip archives here (auto-discovered)
+```
 
-WIZard auto-detects `<exe_dir>/runtime/` (as well as `<exe_dir>/../runtime/` and `./runtime/`) before falling back to `ANDROID_SDK_ROOT` / `ANDROID_HOME` or standard OS SDK paths — **no Android Studio or separate Android SDK install required.**
+WIZard auto-discovers everything portably across Linux, Windows, and macOS:
+
+- **Runtime:** `<exe_dir>/runtime/`, `<exe_dir>/../runtime/`, `./runtime/`, then `ANDROID_SDK_ROOT` / `ANDROID_HOME` and standard OS SDK paths — **no Android Studio or separate Android SDK install required.**
+- **ROMs:** `<exe_dir>/roms/`, `<exe_dir>/`, `<exe_dir>/../roms/`, `./roms/`, then OS cache (`%LOCALAPPDATA%\wizard-android\roms` on Windows, `~/Library/Caches/wizard-android/roms` on macOS, `~/.cache/wizard-android/roms` on Linux).
+- **Odin Firmware:** `<exe_dir>/firmware/`, `<exe_dir>/roms/`, `<exe_dir>/`, `./firmware/`, `./roms/`, `./testdata/`, then `<cache_root>/firmware/`.
 
 1. Download and extract the archive for your platform from [GitHub Releases](https://github.com/theatlasteam/wizard/releases).
 2. Keep the `runtime/` directory alongside `wizard` / `wizard.exe`.
-3. Launch `./wizard` (Linux/macOS) or `wizard.exe` (Windows) and load your own Odin firmware.
+3. Drop your Odin `.tar.md5` / `.tar` / `.zip` archives into `firmware/` (or `roms/` / alongside `wizard`), and prepared TouchWiz ROM folders into `roms/` (or alongside `wizard`).
+4. Launch `./wizard` (Linux/macOS) or `wizard.exe` (Windows).
 
 > **Note:** Proprietary Samsung ROMs are **not** included in release archives — bring your own Odin `.tar.md5` / `.zip` firmware.
 

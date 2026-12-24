@@ -296,15 +296,60 @@ pub fn patch_build_prop(original: &str, lcd_density: u32, use_software_egl: bool
     out
 }
 
+fn default_wizard_cache_root() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
+            return PathBuf::from(local_app_data).join("wizard-android");
+        }
+        if let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) {
+            return PathBuf::from(home).join(".cache").join("wizard-android");
+        }
+        return PathBuf::from("wizard-android");
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home)
+                .join("Library")
+                .join("Caches")
+                .join("wizard-android");
+        }
+        return PathBuf::from(".cache/wizard-android");
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        let preferred = PathBuf::from("/home/atlas/.cache/wizard-android");
+        if preferred.exists() {
+            return preferred;
+        }
+        if let Some(home) = std::env::var_os("HOME")
+            && !home.is_empty()
+        {
+            return PathBuf::from(home).join(".cache/wizard-android");
+        }
+        preferred
+    }
+}
+
 /// Returns the default local directory containing the official API 10 ARMv7
 /// Ranchu base image (`kernel-ranchu`, `ramdisk.img`, `system.img`).
 pub fn default_api10_base_dir() -> Option<PathBuf> {
-    let mut candidates = Vec::with_capacity(2);
-    if let Ok(home) = std::env::var("HOME")
-        && !home.is_empty()
+    let mut candidates = Vec::with_capacity(6);
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(exe_dir) = exe.parent()
     {
-        candidates.push(PathBuf::from(home).join(".cache/wizard-android/api10-base"));
+        candidates.push(exe_dir.join("runtime").join("bases").join("api10"));
+        if let Some(parent_dir) = exe_dir.parent() {
+            candidates.push(parent_dir.join("runtime").join("bases").join("api10"));
+        }
     }
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.join("runtime").join("bases").join("api10"));
+    }
+    candidates.push(default_wizard_cache_root().join("api10-base"));
+
+    #[cfg(target_os = "linux")]
     candidates.push(PathBuf::from("/home/atlas/.cache/wizard-android/api10-base"));
 
     candidates.into_iter().find(|dir| {
@@ -315,7 +360,7 @@ pub fn default_api10_base_dir() -> Option<PathBuf> {
 }
 
 /// Returns the default cache directory for a transplanted firmware image under
-/// `$HOME/.cache/wizard-android/roms/<sanitized-name>`.
+/// the OS cache root (`<cache_root>/roms/<sanitized-name>`).
 pub fn default_rom_cache_dir(firmware_path: &Path) -> PathBuf {
     let stem = firmware_path
         .file_stem()
@@ -338,13 +383,7 @@ pub fn default_rom_cache_dir(firmware_path: &Path) -> PathBuf {
         sanitized
     };
 
-    let home = std::env::var("HOME")
-        .ok()
-        .filter(|h| !h.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/home/atlas"));
-
-    home.join(".cache/wizard-android/roms").join(dir_name)
+    default_wizard_cache_root().join("roms").join(dir_name)
 }
 
 /// Builds (or returns a valid cached copy of) a bootable TouchWiz ARMv7 Ranchu

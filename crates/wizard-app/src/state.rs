@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -8,8 +9,8 @@ use wizard_emu::{
     AndroidRomSpec, AndroidTouchWizConfig, Arch, BootMode, ConsoleLine, DevicePreset, DisplayMode,
     EmuController, EmuLaunchConfig, EmuStatus, FrameTransport, Framebuffer, LiveQemuConfig,
     LogLevel, QemuCapabilities, QemuCommandSpec, all_presets, build_command,
-    decode_png_to_framebuffer, default_guest_paths, detect_android_emulator, detect_qemu,
-    discover_cached_touchwiz_roms, find_preset,
+    decode_png_to_framebuffer, default_cache_root_dir, default_guest_paths,
+    detect_android_emulator, detect_qemu, discover_cached_touchwiz_roms, find_preset,
 };
 use wizard_fw::{
     FirmwarePackage, PartitionKind, TransplantConfig, build_virtio_metadata_disk,
@@ -17,6 +18,78 @@ use wizard_fw::{
 };
 
 pub const TESTDATA_DIR: &str = "/mnt/Files/wizard/testdata";
+
+/// Returns candidate Odin firmware search directories in strict priority order, deduplicated:
+/// 1. `<exe_dir>/firmware`
+/// 2. `<exe_dir>/roms`
+/// 3. `<exe_dir>`
+/// 4. `<cwd>/firmware`, `<cwd>/roms`, `<cwd>/testdata`
+/// 5. `default_cache_root_dir().join("firmware")`
+/// 6. On Linux only: `/mnt/Files/wizard/testdata` if it exists.
+pub fn firmware_search_dirs() -> Vec<PathBuf> {
+    let exe = std::env::current_exe().ok();
+    let cwd = std::env::current_dir().ok();
+    let cache_root = default_cache_root_dir();
+    firmware_search_dirs_from(exe.as_deref(), cwd.as_deref(), &cache_root)
+}
+
+fn firmware_search_dirs_from(
+    exe_path: Option<&Path>,
+    cwd: Option<&Path>,
+    cache_root: &Path,
+) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    let mut push_unique = |path: PathBuf| {
+        if !path.as_os_str().is_empty() && !roots.contains(&path) {
+            roots.push(path);
+        }
+    };
+
+    if let Some(exe_dir) = exe_path.and_then(Path::parent) {
+        push_unique(exe_dir.join("firmware"));
+        push_unique(exe_dir.join("roms"));
+        push_unique(exe_dir.to_path_buf());
+    }
+    if let Some(cwd_dir) = cwd {
+        push_unique(cwd_dir.join("firmware"));
+        push_unique(cwd_dir.join("roms"));
+        push_unique(cwd_dir.join("testdata"));
+    } else {
+        push_unique(PathBuf::from("firmware"));
+        push_unique(PathBuf::from("roms"));
+        push_unique(PathBuf::from("testdata"));
+    }
+    push_unique(cache_root.join("firmware"));
+
+    #[cfg(target_os = "linux")]
+    {
+        let testdata = PathBuf::from(TESTDATA_DIR);
+        if testdata.is_dir() {
+            push_unique(testdata);
+        }
+    }
+
+    roots
+}
+
+/// Scans [`firmware_search_dirs()`] and deduplicates discovered packages by canonical path.
+pub fn discover_firmwares() -> Vec<FirmwarePackage> {
+    let mut seen_paths = BTreeSet::new();
+    let mut packages = Vec::new();
+    for dir in firmware_search_dirs() {
+        if !dir.is_dir() {
+            continue;
+        }
+        for pkg in scan_firmware_dir(&dir) {
+            let key = fs::canonicalize(&pkg.path).unwrap_or_else(|_| pkg.path.clone());
+            if seen_paths.insert(key) {
+                packages.push(pkg);
+            }
+        }
+    }
+    packages.sort_by(|a, b| a.file_name.cmp(&b.file_name));
+    packages
+}
 pub const DEFAULT_TEST_CALLER: &str = "+15550199";
 pub const DEFAULT_TEST_SMS: &str = "Welcome to WIZard TouchWiz!";
 pub const SHOWCASE_KK_HOME_PNG: &str = "/mnt/Files/wizard/shots/real_kk_home.png";
@@ -261,7 +334,7 @@ impl Drop for State {
 
 impl State {
     pub fn new() -> Self {
-        let firmwares = scan_firmware_dir(Path::new(TESTDATA_DIR));
+        let firmwares = discover_firmwares();
         let cached_roms = discover_cached_touchwiz_roms();
         let android_emu_available = detect_android_emulator().is_some();
         let presets = all_presets();
@@ -350,6 +423,60 @@ impl State {
         };
         state.refresh_framebuffer();
         state
+    }
+
+    /// Rescans ROM and Odin firmware search directories, preserving active selections when still valid.
+    pub fn rescan_library(&mut self) {
+        let prev_rom = self
+            .cached_roms
+            .get(self.active_rom)
+            .map(|r| fs::canonicalize(&r.output_dir).unwrap_or_else(|_| r.output_dir.clone()));
+        let prev_fw = self
+            .firmwares
+            .get(self.active_fw)
+            .map(|fw| fs::canonicalize(&fw.path).unwrap_or_else(|_| fw.path.clone()));
+
+        self.cached_roms = discover_cached_touchwiz_roms();
+        self.firmwares = discover_firmwares();
+        self.android_emu_available = detect_android_emulator().is_some();
+
+        self.active_rom = prev_rom
+            .and_then(|key| {
+                self.cached_roms.iter().position(|r| {
+                    fs::canonicalize(&r.output_dir).unwrap_or_else(|_| r.output_dir.clone()) == key
+                })
+            })
+            .unwrap_or(0);
+        if self.cached_roms.is_empty() {
+            self.rom_focused = false;
+        }
+
+        let next_fw = prev_fw
+            .and_then(|key| {
+                self.firmwares.iter().position(|fw| {
+                    fs::canonicalize(&fw.path).unwrap_or_else(|_| fw.path.clone()) == key
+                })
+            })
+            .unwrap_or(0);
+        if next_fw != self.active_fw {
+            self.active_fw = next_fw;
+            self.selected_partition = 0;
+        } else if let Some(fw) = self.firmwares.get(self.active_fw) {
+            if self.selected_partition >= fw.partitions.len() {
+                self.selected_partition = 0;
+            }
+        } else {
+            self.selected_partition = 0;
+        }
+
+        self.last_key_note = format!(
+            "Rescanned: {} ROM(s), {} firmware package(s).",
+            self.cached_roms.len(),
+            self.firmwares.len()
+        );
+        if !self.emu.is_live_any() && !self.showcase_live {
+            self.refresh_framebuffer();
+        }
     }
 
     /// Registers Rune's frame waker for instant push-driven live TouchWiz / QEMU framebuffer updates.
