@@ -61,6 +61,7 @@ const RANCHU_EXT4_FEATURES: &str = "^ext_attr,^dir_index,^64bit,^flex_bg,^metada
 /// - `libutils.so` (`0xa8100000`; matches AOSP `epoll`/`SortedVector` `Looper`)
 const API10_OVERLAY_FILES: &[&str] = &[
     "bin/qemud",
+    "bin/rild",
     "lib/libreference-ril.so",
     "lib/hw/gps.goldfish.so",
     "lib/hw/gps.ranchu.so",
@@ -439,6 +440,20 @@ pub fn prepare_touchwiz_rom(config: &TransplantConfig) -> Result<TransplantedRom
     fs::create_dir_all(&egl_dir)?;
     fs::write(egl_dir.join("egl.cfg"), "0 0 android\n")?;
 
+    // Apply GT-S5360 telephony fixes so RIL connects over Ranchu's qemu_pipe
+    // without crashing com.android.phone or InCallScreen.
+    let libril_path = sysroot_dir.join("lib/libril.so");
+    if libril_path.is_file() {
+        let mut libril_bytes = fs::read(&libril_path)?;
+        if patch_gb_libril_bytes(&mut libril_bytes) {
+            fs::write(&libril_path, libril_bytes)?;
+        }
+    }
+    let phone_apk_path = sysroot_dir.join("app/Phone.apk");
+    if phone_apk_path.is_file() {
+        let _ = patch_gb_phone_apk(&phone_apk_path)?;
+    }
+
     // 5. Patch build.prop and read authentic model/version identity.
     let build_prop_path = sysroot_dir.join("build.prop");
     let raw_prop = fs::read_to_string(&build_prop_path)?;
@@ -776,6 +791,117 @@ fn dimensions_for_density(lcd_density: u32) -> (u32, u32) {
     }
 }
 
+/// Patches Samsung `GT-S5360` `libril.so` (`S5360DXMJ1`) so it works with
+/// AOSP API 10 `libreference-ril.so` on Ranchu:
+/// 1. `RIL_register` (`0x5c38`): `cmp r2, #1` -> `cmp r2, #2` to accept `RIL_VERSION == 4`
+///    while preserving Samsung's OEM request table (e.g. `10014` `LOCK_INFO`).
+/// 2. `dispatchRaw` (`0x4784`, `OEM_HOOK_RAW`): return `RIL_E_REQUEST_NOT_SUPPORTED` (6)
+///    instead of echoing Samsung's 4-byte `[06 05 00 04]` PIN-retry query back to
+///    `IccCard.getPinRemainingDone(IccCard.java:906)`, which indexes `byte[4..8]`.
+///
+/// Only mutates bytes when the exact expected `S5360DXMJ1` signatures match.
+fn patch_gb_libril_bytes(bytes: &mut [u8]) -> bool {
+    const VERSION_CHECK_OFF: usize = 0x5c38;
+    const DISPATCH_RAW_OFF: usize = 0x4784;
+    const EXPECTED_DISPATCH_PROLOGUE: [u8; 16] = [
+        0x70, 0xb5, 0x82, 0xb0, 0x10, 0x4c, 0x0d, 0x1c, 0x00, 0x23, 0x01, 0xa9, 0x7c, 0x44, 0x06,
+        0x1c,
+    ];
+    // push {lr}; movs r0, r1; movs r1, #6; movs r2, #0; movs r3, #0;
+    // bl RIL_onRequestComplete (0x41dc); pop {pc}
+    const DISPATCH_RAW_STUB: [u8; 16] = [
+        0x00, 0xb5, 0x08, 0x1c, 0x06, 0x21, 0x00, 0x22, 0x00, 0x23, 0xff, 0xf7, 0x25, 0xfd, 0x00,
+        0xbd,
+    ];
+
+    if bytes.len() <= VERSION_CHECK_OFF + 2 || bytes.len() <= DISPATCH_RAW_OFF + 16 {
+        return false;
+    }
+    if bytes[VERSION_CHECK_OFF..VERSION_CHECK_OFF + 2] != [0x01, 0x2a]
+        || bytes[DISPATCH_RAW_OFF..DISPATCH_RAW_OFF + 16] != EXPECTED_DISPATCH_PROLOGUE
+    {
+        return false;
+    }
+
+    bytes[VERSION_CHECK_OFF] = 0x02;
+    bytes[DISPATCH_RAW_OFF..DISPATCH_RAW_OFF + 16].copy_from_slice(&DISPATCH_RAW_STUB);
+    true
+}
+
+/// Replaces `@0x02050000..02050002` TouchWiz color resource references in a compiled
+/// Android binary XML buffer with literal `TYPE_INT_COLOR_RGB8` (`0x1d`) values so
+/// `Phone.apk`'s `InCallScreen` renders without preloading `twframework-res.apk`.
+fn inline_twframework_colors_in_xml(buf: &mut [u8]) -> usize {
+    const COLOR_MAP: [(u32, u32); 3] = [
+        (0x0205_0000, 0xffff_ffff),
+        (0x0205_0001, 0xff00_0000),
+        (0x0205_0002, 0xff46_aeff),
+    ];
+
+    let mut replaced = 0usize;
+    if buf.len() < 8 {
+        return 0;
+    }
+    for off in 0..=buf.len() - 8 {
+        if buf[off..off + 4] == [0x08, 0x00, 0x00, 0x01] {
+            let val = u32::from_le_bytes([buf[off + 4], buf[off + 5], buf[off + 6], buf[off + 7]]);
+            if let Some(&(_, argb)) = COLOR_MAP.iter().find(|(res_id, _)| *res_id == val) {
+                buf[off + 3] = 0x1d;
+                buf[off + 4..off + 8].copy_from_slice(&argb.to_le_bytes());
+                replaced += 1;
+            }
+        }
+    }
+    replaced
+}
+
+fn patch_gb_phone_apk(apk_path: &Path) -> Result<usize, FirmwareError> {
+    use std::io::Write;
+    use zip::write::SimpleFileOptions;
+
+    let src_bytes = fs::read(apk_path)?;
+    let reader = std::io::Cursor::new(&src_bytes);
+    let mut archive = zip::ZipArchive::new(reader)
+        .map_err(|e| FirmwareError::Transplant(format!("failed to open Phone.apk: {e}")))?;
+
+    let tmp_path = apk_path.with_extension("apk.tmp");
+    let out_file = File::create(&tmp_path)?;
+    let mut writer = zip::ZipWriter::new(out_file);
+    let mut total_replaced = 0usize;
+
+    for idx in 0..archive.len() {
+        let mut entry = archive
+            .by_index(idx)
+            .map_err(|e| FirmwareError::Transplant(format!("failed to read Phone.apk entry: {e}")))?;
+        let name = entry.name().to_string();
+        let method = entry.compression();
+        let mut data = Vec::with_capacity(entry.size() as usize);
+        entry.read_to_end(&mut data)?;
+
+        if name.starts_with("res/") && name.ends_with(".xml") {
+            total_replaced += inline_twframework_colors_in_xml(&mut data);
+        }
+
+        let opts = SimpleFileOptions::default().compression_method(method);
+        writer
+            .start_file(&name, opts)
+            .map_err(|e| FirmwareError::Transplant(format!("failed to write Phone.apk entry: {e}")))?;
+        writer.write_all(&data)?;
+    }
+
+    writer
+        .finish()
+        .map_err(|e| FirmwareError::Transplant(format!("failed to finalize Phone.apk: {e}")))?;
+
+    if total_replaced > 0 {
+        fs::rename(&tmp_path, apk_path)?;
+    } else {
+        let _ = fs::remove_file(&tmp_path);
+    }
+
+    Ok(total_replaced)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -871,5 +997,40 @@ ro.setupwizard.mode=OPTIONAL
         let json = serde_json::to_string(&meta).unwrap();
         let parsed: CacheMeta = serde_json::from_str(&json).unwrap();
         assert_eq!(meta, parsed);
+    }
+
+    #[test]
+    fn patch_gb_libril_guards_and_patches_exact_signature() {
+        let mut unknown = vec![0u8; 0x6000];
+        assert!(!patch_gb_libril_bytes(&mut unknown));
+
+        let mut matching = vec![0u8; 0x6000];
+        matching[0x5c38..0x5c3a].copy_from_slice(&[0x01, 0x2a]);
+        matching[0x4784..0x4794].copy_from_slice(&[
+            0x70, 0xb5, 0x82, 0xb0, 0x10, 0x4c, 0x0d, 0x1c, 0x00, 0x23, 0x01, 0xa9, 0x7c, 0x44,
+            0x06, 0x1c,
+        ]);
+        assert!(patch_gb_libril_bytes(&mut matching));
+        assert_eq!(&matching[0x5c38..0x5c3a], &[0x02, 0x2a]);
+        assert_eq!(&matching[0x4784..0x478a], &[0x00, 0xb5, 0x08, 0x1c, 0x06, 0x21]);
+        // Idempotent: second run returns false.
+        assert!(!patch_gb_libril_bytes(&mut matching));
+    }
+
+    #[test]
+    fn inline_twframework_colors_replaces_known_ids() {
+        let mut buf = [
+            0x08, 0x00, 0x00, 0x01, 0x02, 0x00, 0x05, 0x02, // @0x02050002 -> #ff46aeff
+            0x08, 0x00, 0x00, 0x01, 0x99, 0x00, 0x05, 0x01, // untouched
+        ];
+        assert_eq!(inline_twframework_colors_in_xml(&mut buf), 1);
+        assert_eq!(
+            &buf[0..8],
+            &[0x08, 0x00, 0x00, 0x1d, 0xff, 0xae, 0x46, 0xff]
+        );
+        assert_eq!(
+            &buf[8..16],
+            &[0x08, 0x00, 0x00, 0x01, 0x99, 0x00, 0x05, 0x01]
+        );
     }
 }
