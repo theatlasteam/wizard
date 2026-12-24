@@ -7,6 +7,7 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::android::{bundled_runtime_roots, system_android_sdk_roots};
 use crate::framebuffer::Framebuffer;
 use crate::qemu::EmuError;
 
@@ -74,20 +75,44 @@ pub fn ensure_adb_server() -> Result<(), EmuError> {
     })
 }
 
-/// Locates an `adb` binary from `PATH` or common Android SDK locations.
-pub fn find_adb_binary() -> PathBuf {
-    let candidates = [
-        "/mnt/Files/Android/sdk/platform-tools/adb",
-        "/run/media/atlas/Files/Android/sdk/platform-tools/adb",
-        "/usr/bin/adb",
-    ];
-    for candidate in candidates {
-        let path = PathBuf::from(candidate);
-        if path.is_file() {
-            return path;
+pub(crate) fn adb_binary_name() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "adb.exe"
+    } else {
+        "adb"
+    }
+}
+
+fn find_adb_binary_in(roots: &[PathBuf], extra_bins: &[PathBuf]) -> PathBuf {
+    let adb_name = adb_binary_name();
+    for root in roots {
+        let candidate = root.join("platform-tools").join(adb_name);
+        if candidate.is_file() {
+            return candidate;
         }
     }
-    PathBuf::from("adb")
+    for candidate in extra_bins {
+        if candidate.is_file() {
+            return candidate.clone();
+        }
+    }
+    PathBuf::from(adb_name)
+}
+
+/// Locates an `adb` binary from bundled `<exe_dir>/runtime/` first, then
+/// `ANDROID_SDK_ROOT`/`ANDROID_HOME`, standard OS SDK locations, `/usr/bin/adb`, or `PATH`.
+pub fn find_adb_binary() -> PathBuf {
+    let mut roots = bundled_runtime_roots();
+    for root in system_android_sdk_roots() {
+        if !roots.contains(&root) {
+            roots.push(root);
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    let extra_bins = [PathBuf::from("/usr/bin/adb")];
+    #[cfg(target_os = "windows")]
+    let extra_bins: [PathBuf; 0] = [];
+    find_adb_binary_in(&roots, &extra_bins)
 }
 
 /// Executes a shell command on `serial` using pure-Rust ADB TCP framing.
@@ -487,5 +512,27 @@ mod tests {
         assert!(parse_fb_header(99, &[0; 64]).is_err());
         assert!(parse_fb_header(1, &[0; 16]).is_err());
         assert!(parse_fb_header(2, &[0; 48]).is_err());
+    }
+
+    #[test]
+    fn find_adb_binary_prefers_bundled_runtime_over_system_paths() {
+        let base = std::env::temp_dir().join(format!("wizard-adb-rt-prio-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let bundled = base.join("runtime");
+        let system = base.join("system-sdk");
+        let extra = base.join("usr-bin-adb");
+        let adb_name = adb_binary_name();
+
+        let bundled_adb = bundled.join("platform-tools").join(adb_name);
+        let system_adb = system.join("platform-tools").join(adb_name);
+        for p in [&bundled_adb, &system_adb, &extra] {
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, b"stub").unwrap();
+        }
+
+        let found = find_adb_binary_in(&[bundled.clone(), system.clone()], std::slice::from_ref(&extra));
+        assert_eq!(found, bundled_adb);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

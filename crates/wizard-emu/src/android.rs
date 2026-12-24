@@ -75,17 +75,118 @@ pub struct AndroidEmulatorPaths {
     pub adb_bin: PathBuf,
 }
 
-/// Probes the host environment for the Android SDK `qemu-system-armel-headless` binary.
-pub fn detect_android_emulator() -> Option<AndroidEmulatorPaths> {
-    let mut sdk_candidates = Vec::new();
-    for env_key in ["ANDROID_SDK_ROOT", "ANDROID_HOME"] {
-        if let Some(val) = std::env::var_os(env_key) {
-            sdk_candidates.push(PathBuf::from(val));
+/// Returns candidate portable runtime directories bundled alongside the WIZard executable,
+/// in strict priority order:
+/// 1. `<current_exe_dir>/runtime`
+/// 2. `<current_exe_dir>/../runtime`
+/// 3. `./runtime` (current working directory)
+pub(crate) fn bundled_runtime_roots() -> Vec<PathBuf> {
+    let exe = std::env::current_exe().ok();
+    let cwd = std::env::current_dir().ok();
+    bundled_runtime_roots_from(exe.as_deref(), cwd.as_deref())
+}
+
+fn bundled_runtime_roots_from(exe_path: Option<&Path>, cwd: Option<&Path>) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    let mut push_unique = |path: PathBuf| {
+        if !roots.contains(&path) {
+            roots.push(path);
+        }
+    };
+
+    if let Some(exe_dir) = exe_path.and_then(Path::parent) {
+        push_unique(exe_dir.join("runtime"));
+        if let Some(parent_dir) = exe_dir.parent() {
+            push_unique(parent_dir.join("runtime"));
         }
     }
-    sdk_candidates.push(PathBuf::from("/mnt/Files/Android/sdk"));
-    sdk_candidates.push(PathBuf::from("/run/media/atlas/Files/Android/sdk"));
+    if let Some(cwd_dir) = cwd {
+        push_unique(cwd_dir.join("runtime"));
+    } else {
+        push_unique(PathBuf::from("runtime"));
+    }
+    roots
+}
 
+/// Returns candidate Android SDK roots from environment variables and standard OS locations.
+pub(crate) fn system_android_sdk_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    let mut push_unique = |path: PathBuf| {
+        if !path.as_os_str().is_empty() && !roots.contains(&path) {
+            roots.push(path);
+        }
+    };
+
+    for env_key in ["ANDROID_SDK_ROOT", "ANDROID_HOME"] {
+        if let Some(val) = std::env::var_os(env_key) {
+            push_unique(PathBuf::from(val));
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+        let home_path = PathBuf::from(home);
+        push_unique(home_path.join("Android").join("Sdk"));
+        push_unique(home_path.join("Library").join("Android").join("sdk"));
+    }
+    if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
+        push_unique(PathBuf::from(local_app_data).join("Android").join("Sdk"));
+    }
+    push_unique(PathBuf::from("/mnt/Files/Android/sdk"));
+    push_unique(PathBuf::from("/run/media/atlas/Files/Android/sdk"));
+    roots
+}
+
+/// Relative paths to the headless ARMel QEMU binary inside an SDK or bundled `runtime/` root.
+fn qemu_armel_candidates() -> &'static [&'static str] {
+    #[cfg(target_os = "linux")]
+    {
+        &["emulator/qemu/linux-x86_64/qemu-system-armel-headless"]
+    }
+    #[cfg(target_os = "windows")]
+    {
+        &["emulator/qemu/windows-x86_64/qemu-system-armel-headless.exe"]
+    }
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        &[
+            "emulator/qemu/darwin-aarch64/qemu-system-armel-headless",
+            "emulator/qemu/darwin-x86_64/qemu-system-armel-headless",
+        ]
+    }
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    {
+        &["emulator/qemu/darwin-x86_64/qemu-system-armel-headless"]
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "windows",
+        all(target_os = "macos", any(target_arch = "aarch64", target_arch = "x86_64"))
+    )))]
+    {
+        &["emulator/qemu/linux-x86_64/qemu-system-armel-headless"]
+    }
+}
+
+fn format_library_search_path(lib64: &Path, swift: &Path) -> String {
+    let sep = if cfg!(target_os = "windows") { ";" } else { ":" };
+    format!("{}{sep}{}", lib64.display(), swift.display())
+}
+
+#[cfg(target_os = "windows")]
+fn prepend_to_path(prefix: &str, existing: Option<&std::ffi::OsStr>) -> std::ffi::OsString {
+    let mut out = std::ffi::OsString::from(prefix);
+    if let Some(prev) = existing
+        && !prev.is_empty()
+    {
+        out.push(";");
+        out.push(prev);
+    }
+    out
+}
+
+fn detect_android_emulator_in(
+    sdk_candidates: &[PathBuf],
+    adb_bin: PathBuf,
+) -> Option<AndroidEmulatorPaths> {
     #[cfg(target_os = "linux")]
     let avd_home = {
         let shm_dir = PathBuf::from("/dev/shm");
@@ -98,24 +199,38 @@ pub fn detect_android_emulator() -> Option<AndroidEmulatorPaths> {
     };
     #[cfg(not(target_os = "linux"))]
     let avd_home = default_android_cache_root().join("avd");
-    let adb_bin = find_adb_binary();
 
     for sdk_root in sdk_candidates {
-        let emulator_bin = sdk_root.join("emulator/qemu/linux-x86_64/qemu-system-armel-headless");
-        if emulator_bin.is_file() {
-            let lib64 = sdk_root.join("emulator/lib64");
-            let swift = lib64.join("gles_swiftshader");
-            let ld_library_path = format!("{}:{}", lib64.display(), swift.display());
-            return Some(AndroidEmulatorPaths {
-                sdk_root,
-                emulator_bin,
-                ld_library_path,
-                avd_home,
-                adb_bin,
-            });
+        for rel in qemu_armel_candidates() {
+            let emulator_bin = sdk_root.join(rel);
+            if emulator_bin.is_file() {
+                let lib64 = sdk_root.join("emulator").join("lib64");
+                let swift = lib64.join("gles_swiftshader");
+                let ld_library_path = format_library_search_path(&lib64, &swift);
+                return Some(AndroidEmulatorPaths {
+                    sdk_root: sdk_root.clone(),
+                    emulator_bin,
+                    ld_library_path,
+                    avd_home,
+                    adb_bin,
+                });
+            }
         }
     }
     None
+}
+
+/// Probes bundled `<exe_dir>/runtime/` roots first, then `ANDROID_SDK_ROOT`/`ANDROID_HOME`
+/// and standard OS SDK locations for `qemu-system-armel-headless(.exe)`.
+pub fn detect_android_emulator() -> Option<AndroidEmulatorPaths> {
+    let mut sdk_candidates = bundled_runtime_roots();
+    for root in system_android_sdk_roots() {
+        if !sdk_candidates.contains(&root) {
+            sdk_candidates.push(root);
+        }
+    }
+    let adb_bin = find_adb_binary();
+    detect_android_emulator_in(&sdk_candidates, adb_bin)
 }
 
 /// Full specification for booting a transplanted Android TouchWiz ROM (API 10 GB through API 21 LP).
@@ -542,10 +657,19 @@ impl AndroidTouchWizVm {
             .args(&args)
             .env("ANDROID_AVD_HOME", &paths.avd_home)
             .env("ANDROID_SDK_ROOT", &paths.sdk_root)
-            .env("LD_LIBRARY_PATH", &paths.ld_library_path)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+
+        #[cfg(target_os = "linux")]
+        child_cmd.env("LD_LIBRARY_PATH", &paths.ld_library_path);
+        #[cfg(target_os = "macos")]
+        child_cmd.env("DYLD_LIBRARY_PATH", &paths.ld_library_path);
+        #[cfg(target_os = "windows")]
+        {
+            let existing = std::env::var_os("PATH");
+            child_cmd.env("PATH", prepend_to_path(&paths.ld_library_path, existing.as_deref()));
+        }
 
         let mut child = child_cmd.spawn().map_err(|source| EmuError::SpawnFailed {
             binary: binary_str.clone(),
@@ -2240,14 +2364,37 @@ fn infer_touchwiz_version(android_version: &str) -> Option<&'static str> {
 }
 
 fn default_android_cache_root() -> PathBuf {
-    let preferred = PathBuf::from("/home/atlas/.cache/wizard-android");
-    if preferred.exists() {
-        return preferred;
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
+            return PathBuf::from(local_app_data).join("wizard-android");
+        }
+        if let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) {
+            return PathBuf::from(home).join(".cache").join("wizard-android");
+        }
+        return PathBuf::from("wizard-android");
     }
-    if let Some(home) = std::env::var_os("HOME") {
-        return PathBuf::from(home).join(".cache/wizard-android");
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home)
+                .join("Library")
+                .join("Caches")
+                .join("wizard-android");
+        }
+        return PathBuf::from(".cache/wizard-android");
     }
-    preferred
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        let preferred = PathBuf::from("/home/atlas/.cache/wizard-android");
+        if preferred.exists() {
+            return preferred;
+        }
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home).join(".cache/wizard-android");
+        }
+        preferred
+    }
 }
 
 fn resolve_sysdir(rom_dir: &Path, android_version: &str) -> PathBuf {
@@ -2773,5 +2920,72 @@ mod tests {
             Some("Window{4182a3b0 com.sec.android.app.launcher/com.android.launcher2.Launcher}".to_string())
         );
         assert_eq!(parse_focused_window("  mCurrentFocus=null\n"), None);
+    }
+
+    #[test]
+    fn bundled_runtime_roots_order_and_dedup() {
+        let exe = Path::new("/opt/wizard/bin/wizard");
+        let cwd = Path::new("/home/user/work");
+        let roots = bundled_runtime_roots_from(Some(exe), Some(cwd));
+        assert_eq!(
+            roots,
+            vec![
+                PathBuf::from("/opt/wizard/bin/runtime"),
+                PathBuf::from("/opt/wizard/runtime"),
+                PathBuf::from("/home/user/work/runtime"),
+            ]
+        );
+
+        let same_cwd = Path::new("/opt/wizard/bin");
+        let deduped = bundled_runtime_roots_from(Some(exe), Some(same_cwd));
+        assert_eq!(
+            deduped,
+            vec![
+                PathBuf::from("/opt/wizard/bin/runtime"),
+                PathBuf::from("/opt/wizard/runtime"),
+            ]
+        );
+    }
+
+    #[test]
+    fn detect_android_emulator_prefers_bundled_runtime_over_system_sdk() {
+        let base = std::env::temp_dir().join(format!(
+            "wizard-emu-rt-prio-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let bundled = base.join("runtime");
+        let system = base.join("system-sdk");
+        let rel = qemu_armel_candidates()[0];
+
+        for root in [&bundled, &system] {
+            let emu_bin = root.join(rel);
+            fs::create_dir_all(emu_bin.parent().unwrap()).unwrap();
+            fs::write(&emu_bin, b"stub").unwrap();
+        }
+
+        let adb_stub = bundled.join("platform-tools").join(crate::adb_fb::adb_binary_name());
+        let detected = detect_android_emulator_in(
+            &[bundled.clone(), system.clone()],
+            adb_stub.clone(),
+        )
+        .expect("should detect bundled runtime emulator");
+
+        assert_eq!(detected.sdk_root, bundled);
+        assert_eq!(detected.emulator_bin, bundled.join(rel));
+        assert_eq!(detected.adb_bin, adb_stub);
+        let sep = if cfg!(target_os = "windows") { ";" } else { ":" };
+        let expected_lib_path = format!(
+            "{}{sep}{}",
+            bundled.join("emulator").join("lib64").display(),
+            bundled
+                .join("emulator")
+                .join("lib64")
+                .join("gles_swiftshader")
+                .display()
+        );
+        assert_eq!(detected.ld_library_path, expected_lib_path);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
