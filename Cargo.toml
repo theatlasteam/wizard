@@ -18,6 +18,7 @@ rune-kit = { git = "https://github.com/anomalyco/rune", branch = "dev", default-
 rune-theme-opencode = { git = "https://github.com/anomalyco/rune", branch = "dev" }
 tar = "0.4"
 zip = { version = "2.2", default-features = false, features = ["deflate"] }
+flate2 = "1.1"
 md-5 = "0.10"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"

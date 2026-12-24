@@ -18,7 +18,10 @@ pub use android::{
     AndroidEmulatorPaths, AndroidRomSpec, AndroidTouchWizConfig, AndroidTouchWizVm,
     android_api_level_from_version, detect_android_emulator, discover_cached_touchwiz_roms,
 };
-pub use emu_console::{EmuConsoleClient, format_key_cmd, format_touch_cmd, x11_keysym_to_evdev};
+pub use emu_console::{
+    EmuConsoleClient, decode_png_to_framebuffer, format_key_cmd, format_touch_cmd,
+    x11_keysym_to_evdev,
+};
 pub use framebuffer::{DisplayMode, Framebuffer};
 pub use live::{LiveQemuConfig, LiveQemuVm, default_guest_paths};
 pub use presets::{Arch, DevicePreset, all_presets, find_preset};

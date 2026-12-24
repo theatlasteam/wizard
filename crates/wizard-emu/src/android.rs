@@ -15,16 +15,17 @@ use serde::{Deserialize, Serialize};
 use wizard_fw::TransplantedRom;
 
 use crate::adb_fb::{adb_shell, ensure_adb_server, fetch_framebuffer, find_adb_binary};
-use crate::emu_console::{EmuConsoleClient, x11_keysym_to_evdev};
+use crate::emu_console::{EmuConsoleClient, decode_png_to_framebuffer, x11_keysym_to_evdev};
 use crate::framebuffer::Framebuffer;
 use crate::qemu::{BootMode, ConsoleLine, EmuError, LogLevel, QemuCommandSpec};
 use crate::qmp::{JsonValue, parse_json};
 
-/// Console ports safe for dynamic allocation (deliberately excludes `5560`).
+/// Console ports safe for dynamic allocation (deliberately excludes `5560` and `5562`).
 const CANDIDATE_CONSOLE_PORTS: &[u16] = &[
     5554, 5556, 5558, 5564, 5566, 5568, 5570, 5572, 5574, 5576, 5578, 5580, 5582, 5584,
 ];
-const FRAME_INTERVAL: Duration = Duration::from_millis(48); // ~20.8 FPS
+const FRAME_INTERVAL: Duration = Duration::from_millis(48); // ~20.8 FPS (ADB raw framebuffer)
+const CONSOLE_PNG_INTERVAL: Duration = Duration::from_millis(40); // ~20-25 FPS (console GPU PNG stream)
 const CONSOLE_CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Detected Android SDK emulator runtime paths.
@@ -294,9 +295,9 @@ pub fn discover_cached_touchwiz_roms() -> Vec<AndroidRomSpec> {
     }
 
     specs.sort_by(|a, b| {
-        a.model_code
-            .cmp(&b.model_code)
-            .then_with(|| a.android_version.cmp(&b.android_version))
+        b.api_level()
+            .cmp(&a.api_level())
+            .then_with(|| a.model_code.cmp(&b.model_code))
             .then_with(|| a.output_dir.cmp(&b.output_dir))
     });
     specs
@@ -330,8 +331,8 @@ impl AndroidTouchWizConfig {
     }
 }
 
-/// Running multi-version Android TouchWiz VM managed via ADB `framebuffer:`, `logcat`, and
-/// the Emulator Console TCP control protocol.
+/// Running multi-version Android TouchWiz VM managed via Emulator Console PNG screenshots
+/// (API >= 16), ADB `framebuffer:` (API < 16), `logcat`, and the Emulator Console TCP control protocol.
 pub struct AndroidTouchWizVm {
     pid: u32,
     console_port: u16,
@@ -340,7 +341,8 @@ pub struct AndroidTouchWizVm {
     command_spec: QemuCommandSpec,
     child: Mutex<Option<Child>>,
     logcat_child: Arc<Mutex<Option<Child>>>,
-    console: Arc<Mutex<Option<EmuConsoleClient>>>,
+    console: Arc<Mutex<Option<Arc<EmuConsoleClient>>>>,
+    fb_temp_path: Option<PathBuf>,
     fb: Arc<Mutex<(u64, Framebuffer)>>,
     logs: Arc<Mutex<Vec<ConsoleLine>>>,
     boot_completed: Arc<AtomicBool>,
@@ -450,7 +452,10 @@ impl AndroidTouchWizVm {
 
         let logs = Arc::new(Mutex::new(Vec::new()));
         let logcat_child: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
-        let console: Arc<Mutex<Option<EmuConsoleClient>>> = Arc::new(Mutex::new(None));
+        let console: Arc<Mutex<Option<Arc<EmuConsoleClient>>>> = Arc::new(Mutex::new(None));
+        let use_console_fb = rom.api_level() >= 16;
+        let fb_temp_path = use_console_fb
+            .then(|| std::env::temp_dir().join(format!("wizard-fb-{console_port}.png")));
         let fb = Arc::new(Mutex::new((
             0u64,
             Framebuffer::new(rom.lcd_width, rom.lcd_height),
@@ -527,7 +532,7 @@ impl AndroidTouchWizVm {
                                 format!("Emulator console connected on 127.0.0.1:{console_port}"),
                             );
                             if let Ok(mut guard) = console_ref.lock() {
-                                *guard = Some(client);
+                                *guard = Some(Arc::new(client));
                             }
                             return;
                         }
@@ -632,9 +637,73 @@ impl AndroidTouchWizVm {
             }));
         }
 
-        // Background thread 3: stream ADB `framebuffer:` (gentle 4 FPS during boot so single-core
-        // PackageManager/dexopt isn't starved, then full ~20 FPS once boot completes).
-        {
+        // Background thread 3:
+        // - API >= 16 (Jelly Bean / KitKat / Lollipop): stream host-GPU frames via persistent
+        //   authenticated Emulator Console `screenrecord screenshot <tmp.png>` -> pure-Rust PNG decode.
+        // - API < 16 (Gingerbread): stream raw ADB `framebuffer:`.
+        // Poll gently (~4 FPS) while booting so single-core PackageManager/dexopt isn't starved,
+        // then ramp up once `sys.boot_completed=1`.
+        if let Some(tmp_path) = fb_temp_path.clone() {
+            let console_ref = Arc::clone(&console);
+            let fb_ref = Arc::clone(&fb);
+            let logs_ref = Arc::clone(&logs);
+            let boot_flag = Arc::clone(&boot_completed);
+            let stop_ref = Arc::clone(&stop_flag);
+
+            threads.push(thread::spawn(move || {
+                let mut logged_first_frame = false;
+                while !stop_ref.load(Ordering::Acquire) {
+                    // On API >= 16, defer `screenrecord screenshot` until `sys.boot_completed=1`
+                    // so early boot isn't spammed with `display: 0 (0x0)` console errors/timeouts.
+                    if !boot_flag.load(Ordering::Acquire) {
+                        sleep_interruptible(&stop_ref, Duration::from_millis(250));
+                        continue;
+                    }
+                    let tick = Instant::now();
+                    let client = console_ref
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .clone();
+                    let Some(client) = client else {
+                        sleep_interruptible(&stop_ref, Duration::from_millis(250));
+                        continue;
+                    };
+                    match client
+                        .screenshot_png(&tmp_path)
+                        .and_then(|bytes| decode_png_to_framebuffer(&bytes))
+                    {
+                        Ok(frame) => {
+                            if !logged_first_frame {
+                                logged_first_frame = true;
+                                push_log_line(
+                                    &logs_ref,
+                                    started_at,
+                                    LogLevel::Info,
+                                    "android",
+                                    format!(
+                                        "First console GPU framebuffer received ({}x{}) after {:.2}s",
+                                        frame.width,
+                                        frame.height,
+                                        started_at.elapsed().as_secs_f32()
+                                    ),
+                                );
+                            }
+                            if let Ok(mut guard) = fb_ref.lock() {
+                                guard.0 = guard.0.saturating_add(1);
+                                guard.1 = frame;
+                            }
+                            let elapsed = tick.elapsed();
+                            if elapsed < CONSOLE_PNG_INTERVAL {
+                                sleep_interruptible(&stop_ref, CONSOLE_PNG_INTERVAL - elapsed);
+                            }
+                        }
+                        Err(_) => {
+                            sleep_interruptible(&stop_ref, Duration::from_millis(250));
+                        }
+                    }
+                }
+            }));
+        } else {
             let serial_clone = serial.clone();
             let fb_ref = Arc::clone(&fb);
             let logs_ref = Arc::clone(&logs);
@@ -693,6 +762,7 @@ impl AndroidTouchWizVm {
             child: Mutex::new(Some(child)),
             logcat_child,
             console,
+            fb_temp_path,
             fb,
             logs,
             boot_completed,
@@ -876,24 +946,31 @@ impl AndroidTouchWizVm {
                 let _ = handle.join();
             }
         }
+
+        if let Some(ref tmp_path) = self.fb_temp_path {
+            let _ = fs::remove_file(tmp_path);
+        }
     }
 
     fn with_console<F, R>(&self, f: F) -> Result<R, EmuError>
     where
         F: FnOnce(&EmuConsoleClient) -> Result<R, EmuError>,
     {
-        let mut guard = self
-            .console
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if guard.is_none() {
-            let client = EmuConsoleClient::connect(self.console_port, Duration::from_secs(5))?;
-            *guard = Some(client);
-        }
-        let client = guard
-            .as_ref()
-            .ok_or_else(|| EmuError::AndroidError("emulator console not connected".into()))?;
-        f(client)
+        let client = {
+            let mut guard = self
+                .console
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if guard.is_none() {
+                let client =
+                    Arc::new(EmuConsoleClient::connect(self.console_port, Duration::from_secs(5))?);
+                *guard = Some(client);
+            }
+            guard
+                .clone()
+                .ok_or_else(|| EmuError::AndroidError("emulator console not connected".into()))?
+        };
+        f(&client)
     }
 }
 

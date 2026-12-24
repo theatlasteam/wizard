@@ -1,0 +1,255 @@
+use std::fs;
+use std::path::PathBuf;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use wizard_emu::{
+    AndroidTouchWizConfig, EmuController, Framebuffer, detect_android_emulator,
+    discover_cached_touchwiz_roms,
+};
+
+fn non_black_pixel_count(fb: &Framebuffer) -> usize {
+    fb.pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|px| px[0] > 4 || px[1] > 4 || px[2] > 4)
+        .count()
+}
+
+fn channel_means(fb: &Framebuffer) -> (f64, f64, f64) {
+    let px_count = (fb.width as f64) * (fb.height as f64);
+    if px_count == 0.0 {
+        return (0.0, 0.0, 0.0);
+    }
+    let (mut sr, mut sg, mut sb) = (0u64, 0u64, 0u64);
+    for px in fb.pixels.as_chunks::<4>().0 {
+        sr += px[0] as u64;
+        sg += px[1] as u64;
+        sb += px[2] as u64;
+    }
+    (
+        sr as f64 / px_count,
+        sg as f64 / px_count,
+        sb as f64 / px_count,
+    )
+}
+
+fn changed_pixel_count(a: &Framebuffer, b: &Framebuffer) -> usize {
+    a.pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(b.pixels.as_chunks::<4>().0.iter())
+        .filter(|(pa, pb)| pa[..3] != pb[..3])
+        .count()
+}
+
+fn send_tap(ctrl: &EmuController, nx: f32, ny: f32) {
+    ctrl.send_touch(nx, ny, true).expect("tap down");
+    thread::sleep(Duration::from_millis(80));
+    ctrl.send_touch(nx, ny, false).expect("tap up");
+}
+
+fn pid_exists(pid: u32) -> bool {
+    let stat_path = format!("/proc/{pid}/stat");
+    let Ok(stat) = fs::read_to_string(stat_path) else {
+        return false;
+    };
+    if let Some(after_comm) = stat.rsplit_once(')') {
+        let state = after_comm.1.trim_start().chars().next();
+        if state == Some('Z') {
+            return false;
+        }
+    }
+    true
+}
+
+#[test]
+fn jellybean_i9300_live_console_gpu_stream_e2e() {
+    let Some(_emu_paths) = detect_android_emulator() else {
+        println!("Skipping jellybean_e2e: qemu-system-armel-headless not installed");
+        return;
+    };
+
+    let roms = discover_cached_touchwiz_roms();
+    let Some(rom) = roms
+        .into_iter()
+        .find(|r| r.model_code.eq_ignore_ascii_case("GT-I9300") && r.api_level() == 16)
+    else {
+        println!("Skipping jellybean_e2e: cached GT-I9300_JB_4.1.2 ROM not found");
+        return;
+    };
+
+    println!(
+        "Discovered JB ROM: {} {} (Android {}, API {}, {}x{} @ {}dpi, data={}, gpu={})",
+        rom.model_code,
+        rom.model_name,
+        rom.android_version,
+        rom.api_level(),
+        rom.lcd_width,
+        rom.lcd_height,
+        rom.lcd_density,
+        rom.data_partition_size_label(),
+        rom.gpu_mode
+    );
+
+    let shots_dir = PathBuf::from("/mnt/Files/wizard/shots");
+    fs::create_dir_all(&shots_dir).expect("create shots dir");
+    let home_ppm = shots_dir.join("e2e_jb_home.ppm");
+    let drawer_ppm = shots_dir.join("e2e_jb_drawer.ppm");
+
+    let mut ctrl = EmuController::new();
+    let start_t0 = Instant::now();
+    ctrl.start_android_touchwiz(AndroidTouchWizConfig::from_rom(rom))
+        .expect("start_android_touchwiz GT-I9300 4.1.2");
+    let start_elapsed = start_t0.elapsed();
+    println!(
+        "start_android_touchwiz returned in {:.3}s",
+        start_elapsed.as_secs_f32()
+    );
+    assert!(
+        start_elapsed < Duration::from_secs(5),
+        "start_android_touchwiz must be non-blocking (<5s), took {start_elapsed:?}"
+    );
+
+    let serial = ctrl.android_serial().expect("android serial");
+    let pid = match ctrl.status() {
+        wizard_emu::EmuStatus::Running {
+            pid: Some(pid),
+            simulated: false,
+        } => pid,
+        other => panic!("expected Running(simulated=false) with pid, got {other:?}"),
+    };
+    println!("Galaxy S III JB VM running: pid={pid} serial={serial}");
+    assert!(
+        serial != "emulator-5560" && serial != "emulator-5562",
+        "port isolation violated: got {serial}"
+    );
+
+    let boot_deadline = Instant::now() + Duration::from_secs(110);
+    let mut last_stage = String::new();
+    let (fc_boot, home_fb) = loop {
+        let stage = ctrl.android_boot_stage().unwrap_or_default();
+        if stage != last_stage {
+            println!(
+                "  [{:.1}s] boot stage: {stage}",
+                start_t0.elapsed().as_secs_f32()
+            );
+            last_stage = stage;
+        }
+        if ctrl.android_boot_completed()
+            && let Some((count, fb)) = ctrl.live_framebuffer()
+            && count > 0
+            && fb.width == 720
+            && fb.height == 1280
+            && non_black_pixel_count(&fb) > 100_000
+        {
+            break (count, fb);
+        }
+        if Instant::now() >= boot_deadline {
+            let was_booted = ctrl.android_boot_completed();
+            let last_boot_stage = ctrl.android_boot_stage();
+            let last_fb_info = ctrl
+                .live_framebuffer()
+                .map(|(c, f)| (c, f.width, f.height, non_black_pixel_count(&f)));
+            let tail: Vec<String> = ctrl
+                .logs()
+                .into_iter()
+                .filter(|l| !l.message.contains("Failed to take a screenshot"))
+                .rev()
+                .take(35)
+                .map(|l| l.format_line())
+                .collect();
+            ctrl.stop();
+            panic!(
+                "timed out waiting for JB boot_completed + non-black 720x1280 frame (boot_completed={was_booted}, stage={last_boot_stage:?}, fb={last_fb_info:?})\nRecent logs:\n{}",
+                tail.into_iter().rev().collect::<Vec<_>>().join("\n")
+            );
+        }
+        thread::sleep(Duration::from_millis(200));
+    };
+
+    let total_px = (home_fb.width as f64) * (home_fb.height as f64);
+    let non_black = non_black_pixel_count(&home_fb);
+    let non_black_ratio = non_black as f64 / total_px;
+    let means = channel_means(&home_fb);
+    println!(
+        "Booted in {:.2}s! Home frame #{fc_boot}: {}x{}, non_black={non_black} ({:.1}%), mean_rgb=({:.1}, {:.1}, {:.1})",
+        start_t0.elapsed().as_secs_f32(),
+        home_fb.width,
+        home_fb.height,
+        non_black_ratio * 100.0,
+        means.0,
+        means.1,
+        means.2
+    );
+    assert!(
+        non_black_ratio > 0.15,
+        "expected >15% non-black pixels on TouchWiz Nature UX 1.0, got {:.1}%",
+        non_black_ratio * 100.0
+    );
+    assert!(
+        means.0 > 10.0 || means.1 > 10.0 || means.2 > 10.0,
+        "expected non-black mean RGB, got {means:?}"
+    );
+
+    // Measure sustained streaming FPS over 1.5s via persistent console PNG screenshots.
+    let fps_t0 = Instant::now();
+    let (fc_a, _) = ctrl.live_framebuffer().expect("fb snapshot A");
+    thread::sleep(Duration::from_millis(1500));
+    let (fc_b, settled_home_fb) = ctrl.live_framebuffer().expect("fb snapshot B");
+    let frame_delta = fc_b.saturating_sub(fc_a);
+    let fps = frame_delta as f64 / fps_t0.elapsed().as_secs_f64();
+    println!(
+        "Live console GPU PNG stream FPS: {fps:.1} ({frame_delta} frames in {:.2}s)",
+        fps_t0.elapsed().as_secs_f32()
+    );
+    assert!(frame_delta > 0, "expected live frames to keep arriving during FPS probe");
+
+    settled_home_fb
+        .write_ppm(&home_ppm)
+        .expect("write e2e_jb_home.ppm");
+    println!("Saved live 720x1280 frame -> {}", home_ppm.display());
+
+    // Tap the Apps dock button at (648/720, 1200/1280) and verify frames keep arriving cleanly.
+    println!("Sending Apps dock tap (648/720, 1200/1280)...");
+    send_tap(&ctrl, 648.0 / 720.0, 1200.0 / 1280.0);
+    thread::sleep(Duration::from_millis(3000));
+
+    let (fc_after, after_fb) = ctrl.live_framebuffer().expect("post-tap fb");
+    let diff = changed_pixel_count(&settled_home_fb, &after_fb);
+    let after_means = channel_means(&after_fb);
+    println!(
+        "Post-tap frame #{fc_after} (+{} frames): {}x{}, changed_vs_home={diff}, mean_rgb=({:.1}, {:.1}, {:.1})",
+        fc_after.saturating_sub(fc_b),
+        after_fb.width,
+        after_fb.height,
+        after_means.0,
+        after_means.1,
+        after_means.2
+    );
+    assert!(
+        fc_after > fc_b,
+        "expected frames to keep arriving after Apps tap (before={fc_b}, after={fc_after})"
+    );
+    after_fb
+        .write_ppm(&drawer_ppm)
+        .expect("write e2e_jb_drawer.ppm");
+
+    // Clean shutdown and verify ONLY our own spawned PID exited.
+    ctrl.stop();
+    assert!(!ctrl.is_android_touchwiz());
+    assert!(!ctrl.is_live_any());
+    assert_eq!(ctrl.status(), wizard_emu::EmuStatus::Stopped);
+
+    let exit_deadline = Instant::now() + Duration::from_secs(3);
+    while pid_exists(pid) && Instant::now() < exit_deadline {
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert!(
+        !pid_exists(pid),
+        "spawned emulator PID {pid} must exit after stop()"
+    );
+    println!("Clean shutdown confirmed: PID {pid} exited.");
+}

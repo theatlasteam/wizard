@@ -6,5 +6,6 @@ license.workspace = true
 
 [dependencies]
 wizard-fw = { path = "../wizard-fw" }
+flate2.workspace = true
 serde.workspace = true
 thiserror.workspace = true
