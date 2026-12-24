@@ -3,49 +3,51 @@
 //!
 //! This module automates the verified end-to-end recipe for booting a real
 //! Samsung Galaxy Y (`GT-S5360`, Android 2.3.6, TouchWiz 3.0) Odin firmware
-//! package on `qemu-system-armel-headless`:
+//! package on `qemu-system-armel-headless` using 100% pure-Rust filesystem
+//! handling (zero `e2fsprogs` or `mtools` dependencies):
 //!
 //! 1. Extracts `system.img` from the Odin archive using [`extract_firmware`].
-//! 2. Unpacks the FAT32/RFS image with `mcopy`.
-//! 3. Converts Samsung RFS symlink stubs (`99 86 a7 df` magic, UTF-16LE target)
-//!    into real POSIX symlinks.
+//! 2. Unpacks the FAT32/RFS image with `fatfs` via [`crate::pure_fs::unpack_fat_rfs_image`].
+//! 3. Decodes Samsung RFS symlink stubs (`99 86 a7 df` magic, UTF-16LE target)
+//!    directly into an in-memory map (so Windows never fails creating POSIX
+//!    symlinks on NTFS).
 //! 4. Overlays the minimal Ranchu/Goldfish emulator binaries plus the matched
 //!    AOSP 2.3.7 display/input stack (`gralloc.default.so`, `libsurfaceflinger.so`,
 //!    `libui.so`, `libGLES_android.so`, `libandroid_servers.so`, `libutils.so`)
-//!    so `TouchWiz30Launcher`, `SystemUI`, and `InputDispatcher` run without
-//!    Broadcom `/dev/v3d` or `/dev/gememalloc` dependencies.
+//!    read via `ext4-view` so `TouchWiz30Launcher`, `SystemUI`, and
+//!    `InputDispatcher` run without Broadcom `/dev/v3d` or `/dev/gememalloc`
+//!    dependencies.
 //! 5. Wraps `qemu-props` so `dalvik.vm.heapsize=32m` is enforced before Zygote
 //!    starts (preventing the 128 MB Dalvik heap from colliding with prelinked
 //!    `libstagefright.so` at `0xa2f00000`).
 //! 6. Patches `build.prop` and writes `lib/egl/egl.cfg` (`0 0 android`).
 //! 7. Normalizes POSIX permissions and packs Linux 3.10-compatible ext4 images
-//!    (`system.img`, `userdata.img`, `cache.img`) with `mke2fs`.
+//!    (`system.img`, `userdata.img`, `cache.img`) in pure Rust.
 
 use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use serde::{Deserialize, Serialize};
 
 use crate::extract::extract_firmware;
+use crate::pure_fs::{
+    create_empty_ext4_image, pack_host_dir_to_ext4, read_ext4_file, unpack_fat_rfs_image,
+};
 use crate::{FirmwareError, PartitionKind};
 
 /// 4-byte magic header marking a Samsung RFS symlink stub inside FAT32/RFS images.
 pub const RFS_SYMLINK_MAGIC: [u8; 4] = [0x99, 0x86, 0xa7, 0xdf];
 
 /// Maximum stub file size inspected when decoding Samsung RFS symlinks.
-const RFS_SYMLINK_MAX_BYTES: usize = 1024;
+pub(crate) const RFS_SYMLINK_MAX_BYTES: usize = 1024;
 
 /// Default ext4 cache partition size in MiB.
 const DEFAULT_CACHE_SIZE_MB: u32 = 64;
 
 /// Cache metadata filename stored inside [`TransplantConfig::output_dir`].
 const CACHE_META_FILE: &str = "transplant_meta.json";
-
-/// Linux 3.10 `kernel-ranchu`-compatible ext4 feature flags passed to `mke2fs`.
-const RANCHU_EXT4_FEATURES: &str = "^ext_attr,^dir_index,^64bit,^flex_bg,^metadata_csum,^metadata_csum_seed,^orphan_file,^huge_file,^dir_nlink,^extra_isize";
 
 /// Files copied from `api10-base/system.img` directly into matching paths in the
 /// transplanted Samsung `/system` tree.
@@ -446,28 +448,39 @@ pub fn prepare_touchwiz_rom(config: &TransplantConfig) -> Result<TransplantedRom
             ))
         })?;
 
-    // 2. Unpack FAT32/RFS system.img with mcopy.
-    unpack_rfs_system_image(&system_src, &sysroot_dir)?;
-
-    // 3. Convert Samsung RFS symlink stubs to real POSIX symlinks.
-    let symlinks_decoded = convert_rfs_symlinks(&sysroot_dir)?;
+    // 2. Unpack FAT32/RFS system.img in pure Rust (RFS symlinks decoded into
+    //    `symlink_map` without creating POSIX symlinks on the host).
+    let mut symlink_map = unpack_fat_rfs_image(&system_src, &sysroot_dir)?;
+    let symlinks_decoded = symlink_map.len();
 
     // 4. Overlay Ranchu/Goldfish emulator glue and matched AOSP 2.3.7 display/input stack.
     let mut hal_files_overlaid = 0usize;
     for rel in API10_OVERLAY_FILES {
         let dst = sysroot_dir.join(rel);
-        dump_from_ext4(&base_system, &format!("/{rel}"), &dst)?;
+        let bytes = read_ext4_file(&base_system, &format!("/{rel}"))?;
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(&dst, bytes)?;
         hal_files_overlaid += 1;
     }
 
     // Wrap qemu-props so dalvik.vm.heapsize=32m runs before Zygote starts.
     let qemu_props_bin = sysroot_dir.join("bin/qemu-props.bin");
-    dump_from_ext4(&base_system, "/bin/qemu-props", &qemu_props_bin)?;
+    let qemu_props_bytes = read_ext4_file(&base_system, "/bin/qemu-props")?;
+    if let Some(parent) = qemu_props_bin.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(&qemu_props_bin, qemu_props_bytes)?;
     fs::write(sysroot_dir.join("bin/qemu-props"), QEMU_PROPS_WRAPPER)?;
     hal_files_overlaid += 1;
 
     // Install clean init.goldfish.sh reinforcing dalvik.vm.heapsize and setup wizard bypass.
-    fs::write(sysroot_dir.join("etc/init.goldfish.sh"), INIT_GOLDFISH_SH)?;
+    let init_sh_path = sysroot_dir.join("etc/init.goldfish.sh");
+    if let Some(parent) = init_sh_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(&init_sh_path, INIT_GOLDFISH_SH)?;
     hal_files_overlaid += 1;
 
     // Remove Broadcom-only hardware modules and ranchu pipe gralloc modules.
@@ -476,6 +489,8 @@ pub fn prepare_touchwiz_rom(config: &TransplantConfig) -> Result<TransplantedRom
         if target.exists() || target.is_symlink() {
             let _ = fs::remove_file(&target);
         }
+        let target_norm = rel.replace('\\', "/");
+        symlink_map.retain(|k, _| k.to_string_lossy().replace('\\', "/") != target_norm);
     }
 
     // Configure software PixelFlinger 1.4 rendering straight to /dev/graphics/fb0.
@@ -514,17 +529,15 @@ pub fn prepare_touchwiz_rom(config: &TransplantConfig) -> Result<TransplantedRom
     let android_version = read_prop_value(&patched_prop, "ro.build.version.release")
         .unwrap_or_else(|| "2.3.6".to_string());
 
-    // 6. Normalize POSIX permissions before packing ext4.
-    normalize_permissions(&sysroot_dir, &sysroot_dir)?;
-
-    // 7. Pack Ranchu-compatible ext4 partition images.
+    // 6-7. Pack Ranchu-compatible ext4 partition images in pure Rust
+    //      (normalizing POSIX modes and writing symlink_map as ext4 symlinks).
     let system_img = config.output_dir.join("system.img");
     let userdata_img = config.output_dir.join("userdata.img");
     let cache_img = config.output_dir.join("cache.img");
 
-    create_ext4_image(&system_img, config.system_size_mb, Some(&sysroot_dir))?;
-    create_ext4_image(&userdata_img, config.userdata_size_mb, None)?;
-    create_ext4_image(&cache_img, DEFAULT_CACHE_SIZE_MB, None)?;
+    pack_host_dir_to_ext4(&sysroot_dir, &system_img, config.system_size_mb, &symlink_map)?;
+    create_empty_ext4_image(&userdata_img, config.userdata_size_mb)?;
+    create_empty_ext4_image(&cache_img, DEFAULT_CACHE_SIZE_MB)?;
 
     // 8. Copy kernel and ramdisk alongside the partition images.
     let kernel_path = config.output_dir.join("kernel-ranchu");
@@ -606,209 +619,6 @@ fn load_cached_rom(
 
     rom.cached = true;
     Ok(Some(rom))
-}
-
-fn unpack_rfs_system_image(system_img: &Path, dst_dir: &Path) -> Result<(), FirmwareError> {
-    let list_out = Command::new("mdir")
-        .args(["-b", "-i"])
-        .arg(system_img)
-        .arg("::")
-        .output()
-        .map_err(|e| FirmwareError::Transplant(format!("failed to execute mdir: {e}")))?;
-
-    if !list_out.status.success() {
-        return Err(FirmwareError::Transplant(format!(
-            "mdir failed on {}: {}",
-            system_img.display(),
-            String::from_utf8_lossy(&list_out.stderr).trim()
-        )));
-    }
-
-    let entries: Vec<String> = String::from_utf8_lossy(&list_out.stdout)
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .map(ToOwned::to_owned)
-        .collect();
-
-    if entries.is_empty() {
-        return Err(FirmwareError::Transplant(format!(
-            "no entries found in FAT32/RFS image {}",
-            system_img.display()
-        )));
-    }
-
-    let mut cmd = Command::new("mcopy");
-    cmd.args(["-s", "-i"]).arg(system_img);
-    for entry in &entries {
-        cmd.arg(entry);
-    }
-    cmd.arg(dst_dir);
-
-    let out = cmd
-        .output()
-        .map_err(|e| FirmwareError::Transplant(format!("failed to execute mcopy: {e}")))?;
-    if !out.status.success() {
-        return Err(FirmwareError::Transplant(format!(
-            "mcopy failed on {}: {}",
-            system_img.display(),
-            String::from_utf8_lossy(&out.stderr).trim()
-        )));
-    }
-
-    Ok(())
-}
-
-fn convert_rfs_symlinks(dir: &Path) -> Result<usize, FirmwareError> {
-    let mut decoded_count = 0usize;
-
-    for entry_res in fs::read_dir(dir)? {
-        let entry = entry_res?;
-        let path = entry.path();
-        let meta = fs::symlink_metadata(&path)?;
-        let file_type = meta.file_type();
-
-        if file_type.is_symlink() {
-            continue;
-        }
-        if file_type.is_dir() {
-            decoded_count += convert_rfs_symlinks(&path)?;
-            continue;
-        }
-        if !file_type.is_file() {
-            continue;
-        }
-
-        let len = meta.len();
-        if len < 10 || len > RFS_SYMLINK_MAX_BYTES as u64 {
-            continue;
-        }
-
-        let mut buf = Vec::with_capacity(len as usize);
-        File::open(&path)?.read_to_end(&mut buf)?;
-
-        if let Some(target) = decode_rfs_symlink(&buf) {
-            fs::remove_file(&path)?;
-            create_symlink(&target, &path)?;
-            decoded_count += 1;
-        }
-    }
-
-    Ok(decoded_count)
-}
-
-#[cfg(unix)]
-fn create_symlink(target: &str, link_path: &Path) -> Result<(), FirmwareError> {
-    std::os::unix::fs::symlink(target, link_path)?;
-    Ok(())
-}
-
-#[cfg(not(unix))]
-fn create_symlink(_target: &str, link_path: &Path) -> Result<(), FirmwareError> {
-    Err(FirmwareError::Transplant(format!(
-        "POSIX symlinks are unsupported on this platform: {}",
-        link_path.display()
-    )))
-}
-
-fn dump_from_ext4(img_path: &Path, guest_path: &str, dst_path: &Path) -> Result<(), FirmwareError> {
-    if let Some(parent) = dst_path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-
-    let dump_cmd = format!("dump {guest_path} {}", dst_path.display());
-    let out = Command::new("debugfs")
-        .args(["-R", &dump_cmd])
-        .arg(img_path)
-        .output()
-        .map_err(|e| FirmwareError::Transplant(format!("failed to execute debugfs: {e}")))?;
-
-    if !out.status.success() || !dst_path.is_file() {
-        return Err(FirmwareError::Transplant(format!(
-            "debugfs failed to extract '{guest_path}' from {}: {}",
-            img_path.display(),
-            String::from_utf8_lossy(&out.stderr).trim()
-        )));
-    }
-
-    Ok(())
-}
-
-fn normalize_permissions(root: &Path, dir: &Path) -> Result<(), FirmwareError> {
-    set_mode(dir, 0o755)?;
-
-    for entry_res in fs::read_dir(dir)? {
-        let entry = entry_res?;
-        let path = entry.path();
-        let meta = fs::symlink_metadata(&path)?;
-        let file_type = meta.file_type();
-
-        if file_type.is_symlink() {
-            continue;
-        }
-        if file_type.is_dir() {
-            normalize_permissions(root, &path)?;
-            continue;
-        }
-
-        let rel = path.strip_prefix(root).unwrap_or(&path);
-        let rel_str = rel.to_string_lossy();
-        let is_exec = rel_str.starts_with("bin/")
-            || rel_str.starts_with("xbin/")
-            || (rel_str.starts_with("etc/init") && rel_str.ends_with(".sh"));
-        set_mode(&path, if is_exec { 0o755 } else { 0o644 })?;
-    }
-
-    Ok(())
-}
-
-#[cfg(unix)]
-fn set_mode(path: &Path, mode: u32) -> Result<(), FirmwareError> {
-    use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
-    Ok(())
-}
-
-#[cfg(not(unix))]
-fn set_mode(_path: &Path, _mode: u32) -> Result<(), FirmwareError> {
-    Ok(())
-}
-
-pub(crate) fn create_ext4_image(
-    img_path: &Path,
-    size_mb: u32,
-    source_dir: Option<&Path>,
-) -> Result<(), FirmwareError> {
-    if img_path.exists() {
-        fs::remove_file(img_path)?;
-    }
-
-    let size_bytes = u64::from(size_mb)
-        .checked_mul(1024 * 1024)
-        .ok_or_else(|| FirmwareError::Transplant("ext4 image size overflow".to_string()))?;
-    let file = File::create(img_path)?;
-    file.set_len(size_bytes)?;
-    drop(file);
-
-    let mut cmd = Command::new("mke2fs");
-    cmd.args(["-q", "-t", "ext4", "-b", "4096", "-I", "256", "-O", RANCHU_EXT4_FEATURES]);
-    if let Some(dir) = source_dir {
-        cmd.arg("-d").arg(dir);
-    }
-    cmd.arg("-F").arg(img_path);
-
-    let out = cmd
-        .output()
-        .map_err(|e| FirmwareError::Transplant(format!("failed to execute mke2fs: {e}")))?;
-    if !out.status.success() {
-        return Err(FirmwareError::Transplant(format!(
-            "mke2fs failed for {}: {}",
-            img_path.display(),
-            String::from_utf8_lossy(&out.stderr).trim()
-        )));
-    }
-
-    Ok(())
 }
 
 pub(crate) fn read_prop_value(props: &str, key: &str) -> Option<String> {

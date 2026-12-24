@@ -180,6 +180,16 @@ impl EmuConsoleClient {
 /// Decodes an 8-bit non-interlaced PNG (Gray, RGB, GrayAlpha, or RGBA) into an RGBA8 [`Framebuffer`]
 /// with opaque alpha (`255`).
 pub fn decode_png_to_framebuffer(png_bytes: &[u8]) -> Result<Framebuffer, EmuError> {
+    decode_png_impl(png_bytes, false)
+}
+
+/// Decodes an 8-bit non-interlaced PNG into an RGBA8 [`Framebuffer`], preserving source alpha
+/// for GrayAlpha and RGBA images (opaque white/gray/RGB pixels get alpha `255`).
+pub fn decode_png_to_rgba(png_bytes: &[u8]) -> Result<Framebuffer, EmuError> {
+    decode_png_impl(png_bytes, true)
+}
+
+fn decode_png_impl(png_bytes: &[u8], preserve_alpha: bool) -> Result<Framebuffer, EmuError> {
     if png_bytes.len() < PNG_SIGNATURE.len() || &png_bytes[..8] != PNG_SIGNATURE {
         return Err(EmuError::AndroidError("invalid PNG signature".into()));
     }
@@ -358,12 +368,14 @@ pub fn decode_png_to_framebuffer(png_bytes: &[u8]) -> Result<Framebuffer, EmuErr
             4 => {
                 for px in curr_row.as_chunks::<2>().0 {
                     let g = px[0];
-                    pixels.extend_from_slice(&[g, g, g, 255]);
+                    let a = if preserve_alpha { px[1] } else { 255 };
+                    pixels.extend_from_slice(&[g, g, g, a]);
                 }
             }
             6 => {
                 for px in curr_row.as_chunks::<4>().0 {
-                    pixels.extend_from_slice(&[px[0], px[1], px[2], 255]);
+                    let a = if preserve_alpha { px[3] } else { 255 };
+                    pixels.extend_from_slice(&[px[0], px[1], px[2], a]);
                 }
             }
             _ => unreachable!(),

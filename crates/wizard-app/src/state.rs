@@ -539,7 +539,7 @@ impl State {
     }
 
     /// Returns the currently focused TouchWiz ROM when the stage represents a ROM (rather than
-    /// one of the 6 hardware presets in Odin/Splash/Off preview mode).
+    /// one of the 6 hardware presets in Odin/Off preview mode).
     pub fn displayed_rom(&self) -> Option<&AndroidRomSpec> {
         if self.rom_focused {
             self.current_rom()
@@ -870,7 +870,7 @@ impl State {
         if find_preset(&model_code).is_some() {
             self.active_preset = model_code.clone();
         }
-        self.display_mode = DisplayMode::BootSplash;
+        self.display_mode = DisplayMode::TouchWizHome;
         self.last_key_note = format!("Preparing {label}…");
         self.emu.push_log(
             LogLevel::Info,
@@ -1236,7 +1236,7 @@ impl State {
         self.emu.set_display_mode(mode);
         self.boot_mode = match mode {
             DisplayMode::OdinDownloadMode => BootMode::OdinDownloadMode,
-            DisplayMode::BootSplash | DisplayMode::TouchWizHome => BootMode::Normal,
+            DisplayMode::TouchWizHome => BootMode::Normal,
             DisplayMode::PoweredOff => self.boot_mode,
         };
         self.rebuild_command();
@@ -1263,7 +1263,7 @@ impl State {
             return;
         }
         let preset = self.current_preset().clone();
-        // Render non-live modes (Odin, Boot Splash, Powered Off, simulated TouchWiz) at exact 2×
+        // Render non-live modes (Odin, Powered Off, clean blank TouchWiz) at exact 2×
         // HiDPI physical screen pixels so bitmap glyphs never suffer fractional bilinear shimmer.
         let (screen_w, screen_h) = compute_screen_dims(preset.aspect_ratio());
         let (fb_w, fb_h) = ((screen_w as u32) * 2, (screen_h as u32) * 2);
@@ -1360,7 +1360,7 @@ impl State {
                     self.qemu_cmd = spec;
                 }
                 self.boot_mode = BootMode::Normal;
-                self.display_mode = DisplayMode::BootSplash;
+                self.display_mode = DisplayMode::TouchWizHome;
                 self.live_dims = dims;
                 self.emu_status = self.emu.status();
                 self.android_serial = self.emu.android_serial();
@@ -1460,7 +1460,7 @@ impl State {
                     self.qemu_cmd = spec;
                 }
                 self.boot_mode = BootMode::Normal;
-                self.display_mode = DisplayMode::BootSplash;
+                self.display_mode = DisplayMode::TouchWizHome;
                 self.live_dims = (LIVE_QEMU_WIDTH, LIVE_QEMU_HEIGHT);
                 self.live_qmp_state = self.emu.qmp_status().and_then(Result::ok);
                 self.last_key_note =
@@ -1651,9 +1651,8 @@ impl State {
         match key {
             "HOME" => {
                 let next = match self.display_mode {
-                    DisplayMode::PoweredOff => DisplayMode::BootSplash,
+                    DisplayMode::PoweredOff => DisplayMode::TouchWizHome,
                     DisplayMode::OdinDownloadMode => DisplayMode::TouchWizHome,
-                    DisplayMode::BootSplash => DisplayMode::TouchWizHome,
                     DisplayMode::TouchWizHome => DisplayMode::OdinDownloadMode,
                 };
                 self.last_key_note = format!("HOME pressed -> {}", next.as_str());
@@ -1668,7 +1667,7 @@ impl State {
             }
             "POWER" => {
                 let next = if self.display_mode == DisplayMode::PoweredOff {
-                    DisplayMode::BootSplash
+                    DisplayMode::TouchWizHome
                 } else {
                     DisplayMode::PoweredOff
                 };

@@ -4,34 +4,35 @@
 //! - **Gingerbread (API 10) FAT32/RFS** firmware archives (delegating to
 //!   [`prepare_touchwiz_rom`]), and
 //! - **ICS / Jelly Bean / KitKat / Lollipop+ (API 14–24) ext4** firmware
-//!   archives (raw or Android sparse), patching `system.img` in-place via
-//!   `debugfs` with Ranchu/Goldfish HAL overlays, `egl.cfg`, and emulator
-//!   properties while preserving authentic Samsung TouchWiz binaries, symlinks,
-//!   and permissions.
+//!   archives (raw or Android sparse), reading and rebuilding `system.img` in
+//!   100% pure Rust ([`ext4_view`] for reading plus the built-in
+//!   [`crate::pure_fs`] ext4 image builder) with Ranchu/Goldfish HAL overlays,
+//!   `egl.cfg`, and emulator properties while preserving authentic Samsung
+//!   TouchWiz binaries, symlinks, and permissions — zero external `e2fsprogs`
+//!   or `mtools` binaries required on Windows, macOS, or Linux.
 
 use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use serde::{Deserialize, Serialize};
 
 use crate::aosp_base::{ensure_aosp_base, find_cached_api_base_dir};
 use crate::extract::{extract_firmware, unsparse_image};
 use crate::odin::inspect_firmware;
+use crate::pure_fs::{
+    create_empty_ext4_image, extract_ext4_files_with_prefix, read_ext4_file,
+    rebuild_transplanted_ext4_system,
+};
 use crate::sparse::is_sparse_image;
 use crate::transplant::{
-    TempWorkDir, TransplantConfig, TransplantedRom, create_ext4_image, prepare_touchwiz_rom,
-    read_prop_value,
+    TempWorkDir, TransplantConfig, TransplantedRom, prepare_touchwiz_rom, read_prop_value,
 };
 use crate::{FirmwareError, FirmwarePackage, PartitionKind};
 
 /// Cache metadata filename stored inside [`UniversalTransplantConfig::output_dir`].
 const CACHE_META_FILE: &str = "transplant_meta.json";
-
-/// Extra free space appended to Samsung ext4 `system.img` before injecting Ranchu HALs.
-const SYSTEM_GROW_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Ext4 superblock magic (`0xEF53`) little-endian byte offset.
 const EXT4_MAGIC_OFFSET: usize = 0x438;
@@ -78,27 +79,6 @@ const RANCHU_HAL_OVERLAY_FILES: &[&str] = &[
     "lib/hw/lights.goldfish.so",
     "lib/hw/power.goldfish.so",
     "lib/hw/power.ranchu.so",
-];
-
-/// Vendor GPU/display HAL modules removed so SurfaceFlinger selects Ranchu emulation.
-const CONFLICTING_VENDOR_HALS: &[&str] = &[
-    "lib/egl/libEGL_mali.so",
-    "lib/egl/libGLESv1_CM_mali.so",
-    "lib/egl/libGLESv2_mali.so",
-    "lib/egl/libEGL_adreno.so",
-    "lib/egl/libEGL_adreno200.so",
-    "lib/egl/libEGL_POWERVR_SGX540_120.so",
-    "lib/hw/gralloc.exynos4.so",
-    "lib/hw/gralloc.exynos5.so",
-    "lib/hw/gralloc.smdk4x12.so",
-    "lib/hw/gralloc.msm8974.so",
-    "lib/hw/gralloc.msm8226.so",
-    "lib/hw/gralloc.sc8830.so",
-    "lib/hw/hwcomposer.exynos4.so",
-    "lib/hw/hwcomposer.exynos5.so",
-    "lib/hw/hwcomposer.smdk4x12.so",
-    "lib/hw/hwcomposer.msm8974.so",
-    "lib/hw/hwcomposer.sc8830.so",
 ];
 
 /// Configuration for [`prepare_any_touchwiz_firmware`].
@@ -278,11 +258,9 @@ fn transplant_ext4_system(
     firmware_size: u64,
     on_progress: &mut dyn FnMut(&str),
 ) -> Result<TransplantedRom, FirmwareError> {
-    require_ext4_tools()?;
-
-    // Read Samsung build.prop via debugfs (try root `build.prop`, then `system/build.prop`).
+    // Read Samsung build.prop in pure Rust (try root `build.prop`, then `system/build.prop`).
     on_progress("Reading build.prop from Samsung ext4 system.img...");
-    let (raw_build_prop, sys_prefix) = read_build_prop_from_ext4(raw_sys_path)?;
+    let (raw_build_prop, _sys_prefix) = read_build_prop_from_ext4(raw_sys_path)?;
     let info = parse_ext4_build_prop_and_infer_display(&raw_build_prop, pkg.model_code.as_deref());
 
     on_progress(&format!(
@@ -324,97 +302,43 @@ fn transplant_ext4_system(
         }
     }
 
-    // Extract (or reuse cached) Ranchu HAL overlay from base_dir/system.img.
+    // Extract (or reuse cached) Ranchu HAL overlay from base_dir/system.img in pure Rust.
     on_progress(&format!(
         "Preparing Ranchu HAL overlay from API {} base...",
         info.api_level
     ));
-    let overlay_files =
+    let (overlay_dir, hal_files_overlaid) =
         prepare_ranchu_overlay(&base_dir, &base_system, work.path(), on_progress)?;
 
-    // Grow Samsung's system.raw.img by +64 MiB so injected HALs always fit.
-    on_progress("Expanding Samsung ext4 system.img (+64 MiB)...");
-    grow_ext4_image(raw_sys_path, SYSTEM_GROW_BYTES)?;
-
-    // Prepare patched egl.cfg and build.prop staging files.
-    let stage_dir = work.path().join("stage");
-    fs::create_dir_all(&stage_dir)?;
+    // Prepare patched egl.cfg and build.prop contents.
     let egl_cfg_content = if info.api_level >= 16 {
         "0 0 emulation\n"
     } else {
         "0 0 android\n"
     };
-    let egl_cfg_path = stage_dir.join("egl.cfg");
-    fs::write(&egl_cfg_path, egl_cfg_content)?;
-
     let patched_prop = patch_ext4_build_prop(&raw_build_prop, info.lcd_density);
-    let patched_prop_path = stage_dir.join("build.prop");
-    fs::write(&patched_prop_path, &patched_prop)?;
 
-    // Patch Samsung's ext4 system.img in-place via a single debugfs batch script.
+    // Rebuild Samsung's ext4 system.img in 100% pure Rust (preserving exact modes,
+    // uid/gid, symlinks, and layout while stripping conflicting vendor GPU HALs).
     on_progress(&format!(
-        "Injecting {} Ranchu HAL files into system.img...",
-        overlay_files.len()
+        "Rebuilding system.img with {hal_files_overlaid} Ranchu HAL files (pure Rust ext4)..."
     ));
-    let cmds_path = work.path().join("patch_system.debugfs");
-    let mut script = String::with_capacity(4096);
-
-    for hal in CONFLICTING_VENDOR_HALS {
-        script.push_str(&format!("rm {sys_prefix}{hal}\n"));
-    }
-
-    if !sys_prefix.is_empty() {
-        script.push_str(&format!("mkdir {}\n", sys_prefix.trim_end_matches('/')));
-    }
-    for dir in ["bin", "etc", "lib", "lib/egl", "lib/hw"] {
-        script.push_str(&format!("mkdir {sys_prefix}{dir}\n"));
-    }
-
-    let mut hal_files_overlaid = 0usize;
-    for (rel, host_path) in &overlay_files {
-        let mode = if rel.starts_with("bin/")
-            || (rel.starts_with("etc/init") && rel.ends_with(".sh"))
-        {
-            "0100755"
-        } else {
-            "0100644"
-        };
-        let guest_path = format!("{sys_prefix}{rel}");
-        script.push_str(&format!("rm {guest_path}\n"));
-        script.push_str(&format!("write \"{}\" {guest_path}\n", host_path.display()));
-        script.push_str(&format!("set_inode_field {guest_path} mode {mode}\n"));
-        hal_files_overlaid += 1;
-    }
-
-    let guest_egl_cfg = format!("{sys_prefix}lib/egl/egl.cfg");
-    script.push_str(&format!("rm {guest_egl_cfg}\n"));
-    script.push_str(&format!(
-        "write \"{}\" {guest_egl_cfg}\n",
-        egl_cfg_path.display()
-    ));
-    script.push_str(&format!("set_inode_field {guest_egl_cfg} mode 0100644\n"));
-
-    let guest_prop = format!("{sys_prefix}build.prop");
-    script.push_str(&format!("rm {guest_prop}\n"));
-    script.push_str(&format!(
-        "write \"{}\" {guest_prop}\n",
-        patched_prop_path.display()
-    ));
-    script.push_str(&format!("set_inode_field {guest_prop} mode 0100644\n"));
-
-    fs::write(&cmds_path, &script)?;
-    run_debugfs_script(raw_sys_path, &cmds_path, true)?;
-
-    // Run final consistency check and move into output_dir.
-    run_e2fsck_fix(raw_sys_path)?;
+    let staged_system_img = work.path().join("system.transplanted.img");
+    rebuild_transplanted_ext4_system(
+        raw_sys_path,
+        &staged_system_img,
+        &overlay_dir,
+        egl_cfg_content,
+        &patched_prop,
+    )?;
 
     let system_img = cfg.output_dir.join("system.img");
     if system_img.exists() {
         fs::remove_file(&system_img)?;
     }
-    fs::rename(raw_sys_path, &system_img).or_else(|_| {
-        fs::copy(raw_sys_path, &system_img)?;
-        let _ = fs::remove_file(raw_sys_path);
+    fs::rename(&staged_system_img, &system_img).or_else(|_| {
+        fs::copy(&staged_system_img, &system_img)?;
+        let _ = fs::remove_file(&staged_system_img);
         Ok::<_, std::io::Error>(())
     })?;
 
@@ -427,15 +351,15 @@ fn transplant_ext4_system(
     fs::copy(&base_kernel, &kernel_path)?;
     fs::copy(&base_ramdisk, &ramdisk_path)?;
 
-    // Create fresh Ranchu-compatible userdata.img and cache.img.
+    // Create fresh Ranchu-compatible userdata.img and cache.img in pure Rust.
     let userdata_size_mb = if info.api_level >= 16 { 512 } else { 256 };
     on_progress(&format!(
         "Creating userdata.img ({userdata_size_mb} MiB) and cache.img ({DEFAULT_CACHE_SIZE_MB} MiB)..."
     ));
     let userdata_img = cfg.output_dir.join("userdata.img");
     let cache_img = cfg.output_dir.join("cache.img");
-    create_ext4_image(&userdata_img, userdata_size_mb, None)?;
-    create_ext4_image(&cache_img, DEFAULT_CACHE_SIZE_MB, None)?;
+    create_empty_ext4_image(&userdata_img, userdata_size_mb)?;
+    create_empty_ext4_image(&cache_img, DEFAULT_CACHE_SIZE_MB)?;
 
     let ram_mb = default_ram_mb(info.api_level);
     let vm_heap_mb = if ram_mb <= 512 { 64 } else { 128 };
@@ -636,55 +560,12 @@ fn detect_fs_format(head: &[u8]) -> SystemFsFormat {
     SystemFsFormat::Unknown
 }
 
-fn require_ext4_tools() -> Result<(), FirmwareError> {
-    for tool in ["debugfs", "e2fsck", "resize2fs", "mke2fs"] {
-        if !tool_exists(tool) {
-            return Err(FirmwareError::Transplant(format!(
-                "required e2fsprogs tool '{tool}' not found on PATH; install e2fsprogs to transplant ext4 TouchWiz images"
-            )));
-        }
-    }
-    Ok(())
-}
-
-fn tool_exists(tool: &str) -> bool {
-    let exe_name = if cfg!(windows) {
-        format!("{tool}.exe")
-    } else {
-        tool.to_string()
-    };
-
-    if let Some(path_var) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            if dir.join(&exe_name).is_file() {
-                return true;
-            }
-        }
-    }
-
-    #[cfg(unix)]
-    {
-        for fallback in ["/sbin", "/usr/sbin", "/usr/bin", "/bin"] {
-            if Path::new(fallback).join(&exe_name).is_file() {
-                return true;
-            }
-        }
-    }
-
-    false
-}
-
 fn read_build_prop_from_ext4(img_path: &Path) -> Result<(String, &'static str), FirmwareError> {
     for (guest_path, prefix) in [("build.prop", ""), ("system/build.prop", "system/")] {
-        let cmd_str = format!("cat {guest_path}");
-        let out = Command::new("debugfs")
-            .args(["-R", &cmd_str])
-            .arg(img_path)
-            .output()
-            .map_err(|e| FirmwareError::Transplant(format!("failed to execute debugfs: {e}")))?;
-
-        if out.status.success() && !out.stdout.is_empty() {
-            let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        if let Ok(bytes) = read_ext4_file(img_path, guest_path)
+            && !bytes.is_empty()
+        {
+            let text = String::from_utf8_lossy(&bytes).into_owned();
             if text.contains('=') {
                 return Ok((text, prefix));
             }
@@ -929,13 +810,13 @@ fn prepare_ranchu_overlay(
     base_system: &Path,
     work_dir: &Path,
     on_progress: &mut dyn FnMut(&str),
-) -> Result<Vec<(String, PathBuf)>, FirmwareError> {
+) -> Result<(PathBuf, usize), FirmwareError> {
     let preferred_overlay_dir = base_dir.join("ranchu-overlay");
     let marker = preferred_overlay_dir.join(OVERLAY_COMPLETE_MARKER);
 
     if marker.is_file() {
-        let cached = collect_overlay_files(&preferred_overlay_dir);
-        return Ok(cached);
+        let count = count_overlay_files(&preferred_overlay_dir);
+        return Ok((preferred_overlay_dir, count));
     }
 
     // If base_dir is read-only (e.g. bundled next to binary), fall back to work_dir.
@@ -965,113 +846,23 @@ fn prepare_ranchu_overlay(
         Err(_) => "",
     };
 
-    // Create destination subdirectories and batch-dump all present overlay files.
-    let mut script = String::with_capacity(4096);
-    for rel in RANCHU_HAL_OVERLAY_FILES {
-        let dst = overlay_dir.join(rel);
-        if let Some(parent) = dst.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        script.push_str(&format!(
-            "dump {base_prefix}{rel} \"{}\"\n",
-            dst.display()
-        ));
-    }
+    // Extract all present overlay files in 100% pure Rust (via ext4-view).
+    let extracted = extract_ext4_files_with_prefix(
+        &raw_base_sys,
+        RANCHU_HAL_OVERLAY_FILES,
+        base_prefix,
+        &overlay_dir,
+    )?;
 
-    let cmds_path = work_dir.join("extract_overlay.debugfs");
-    fs::write(&cmds_path, &script)?;
-    run_debugfs_script(&raw_base_sys, &cmds_path, false)?;
-
-    // Clean up empty placeholder files if debugfs created any for missing entries.
-    for rel in RANCHU_HAL_OVERLAY_FILES {
-        let dst = overlay_dir.join(rel);
-        if dst.is_file() && fs::metadata(&dst).map(|m| m.len()).unwrap_or(0) == 0 {
-            let _ = fs::remove_file(&dst);
-        }
-    }
-
-    let files = collect_overlay_files(&overlay_dir);
     let _ = fs::write(overlay_dir.join(OVERLAY_COMPLETE_MARKER), "ok\n");
-    Ok(files)
+    Ok((overlay_dir, extracted.len()))
 }
 
-fn collect_overlay_files(overlay_dir: &Path) -> Vec<(String, PathBuf)> {
-    let mut out = Vec::new();
-    for rel in RANCHU_HAL_OVERLAY_FILES {
-        let path = overlay_dir.join(rel);
-        if path.is_file() {
-            out.push(((*rel).to_string(), path));
-        }
-    }
-    out
-}
-
-fn grow_ext4_image(img_path: &Path, extra_bytes: u64) -> Result<(), FirmwareError> {
-    let current_len = fs::metadata(img_path)?.len();
-    let new_len = current_len
-        .checked_add(extra_bytes)
-        .ok_or_else(|| FirmwareError::Transplant("ext4 image resize overflow".to_string()))?;
-
-    let file = fs::OpenOptions::new().write(true).open(img_path)?;
-    file.set_len(new_len)?;
-    drop(file);
-
-    run_e2fsck_fix(img_path)?;
-
-    let out = Command::new("resize2fs")
-        .arg(img_path)
-        .output()
-        .map_err(|e| FirmwareError::Transplant(format!("failed to execute resize2fs: {e}")))?;
-    if !out.status.success() {
-        return Err(FirmwareError::Transplant(format!(
-            "resize2fs failed on {}: {}",
-            img_path.display(),
-            String::from_utf8_lossy(&out.stderr).trim()
-        )));
-    }
-    Ok(())
-}
-
-fn run_e2fsck_fix(img_path: &Path) -> Result<(), FirmwareError> {
-    let out = Command::new("e2fsck")
-        .args(["-fy"])
-        .arg(img_path)
-        .output()
-        .map_err(|e| FirmwareError::Transplant(format!("failed to execute e2fsck: {e}")))?;
-    // e2fsck returns 0 (clean), 1 (errors corrected), or 2 (errors corrected, reboot).
-    let code = out.status.code().unwrap_or(-1);
-    if !matches!(code, 0..=2) {
-        return Err(FirmwareError::Transplant(format!(
-            "e2fsck -fy failed (exit {code}) on {}: {}",
-            img_path.display(),
-            String::from_utf8_lossy(&out.stderr).trim()
-        )));
-    }
-    Ok(())
-}
-
-fn run_debugfs_script(
-    img_path: &Path,
-    cmds_path: &Path,
-    writable: bool,
-) -> Result<(), FirmwareError> {
-    let mut cmd = Command::new("debugfs");
-    if writable {
-        cmd.arg("-w");
-    }
-    cmd.arg("-f").arg(cmds_path).arg(img_path);
-
-    let out = cmd
-        .output()
-        .map_err(|e| FirmwareError::Transplant(format!("failed to execute debugfs: {e}")))?;
-    if !out.status.success() {
-        return Err(FirmwareError::Transplant(format!(
-            "debugfs script failed on {}: {}",
-            img_path.display(),
-            String::from_utf8_lossy(&out.stderr).trim()
-        )));
-    }
-    Ok(())
+fn count_overlay_files(overlay_dir: &Path) -> usize {
+    RANCHU_HAL_OVERLAY_FILES
+        .iter()
+        .filter(|rel| overlay_dir.join(rel).is_file())
+        .count()
 }
 
 #[cfg(test)]

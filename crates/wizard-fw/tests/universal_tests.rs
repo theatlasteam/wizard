@@ -1,10 +1,12 @@
-use std::fs::{self, File};
+use std::collections::HashMap;
+use std::fs;
 use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
+use ext4_view::Ext4;
 use md5::{Digest, Md5};
 use wizard_fw::extract::{CHUNK_TYPE_DONT_CARE, CHUNK_TYPE_RAW};
+use wizard_fw::pure_fs::{pack_host_dir_to_ext4, read_ext4_file};
 use wizard_fw::sparse::{SPARSE_HEADER_MAGIC, SPARSE_HEADER_SIZE};
 use wizard_fw::{
     PartitionKind, UniversalTransplantConfig, inspect_firmware, prepare_any_touchwiz_firmware,
@@ -133,59 +135,22 @@ fn build_sparse_from_raw(raw: &[u8]) -> Vec<u8> {
     sparse
 }
 
-fn create_mock_ext4(img_path: &Path, size_mb: u64, src_dir: &Path) {
-    let f = File::create(img_path).expect("create mock ext4 file");
-    f.set_len(size_mb * 1024 * 1024).expect("set mock ext4 len");
-    drop(f);
-
-    let out = Command::new("mke2fs")
-        .args([
-            "-q",
-            "-t",
-            "ext4",
-            "-b",
-            "4096",
-            "-I",
-            "256",
-            "-O",
-            "^ext_attr,^dir_index,^64bit,^flex_bg,^metadata_csum,^metadata_csum_seed,^orphan_file,^huge_file,^dir_nlink,^extra_isize",
-            "-d",
-        ])
-        .arg(src_dir)
-        .arg("-F")
-        .arg(img_path)
-        .output()
-        .expect("run mke2fs");
-    assert!(
-        out.status.success(),
-        "mke2fs failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+fn create_mock_ext4(img_path: &Path, size_mb: u32, src_dir: &Path) {
+    pack_host_dir_to_ext4(src_dir, img_path, size_mb, &HashMap::new())
+        .expect("pack mock ext4 in pure Rust");
 }
 
-fn debugfs_cat(img_path: &Path, guest_path: &str) -> String {
-    let out = Command::new("debugfs")
-        .args(["-R", &format!("cat {guest_path}")])
-        .arg(img_path)
-        .output()
-        .expect("run debugfs cat");
-    assert!(out.status.success(), "debugfs failed");
-    String::from_utf8_lossy(&out.stdout).into_owned()
-}
-
-fn debugfs_stat_mode(img_path: &Path, guest_path: &str) -> Option<String> {
-    let out = Command::new("debugfs")
-        .args(["-R", &format!("stat {guest_path}")])
-        .arg(img_path)
-        .output()
-        .expect("run debugfs stat");
-    let text = String::from_utf8_lossy(&out.stdout);
-    for line in text.lines() {
-        if let Some(pos) = line.find("Mode:") {
-            return Some(line[pos..].trim().to_string());
-        }
+fn ext4_cat(img_path: &Path, guest_path: &str) -> String {
+    match read_ext4_file(img_path, guest_path) {
+        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+        Err(_) => String::new(),
     }
-    None
+}
+
+fn ext4_mode(img_path: &Path, guest_path: &str) -> Option<u16> {
+    let fs_view = Ext4::load_from_path(img_path).expect("load ext4 with ext4-view");
+    let norm = format!("/{}", guest_path.trim_start_matches('/'));
+    fs_view.metadata(norm.as_str()).ok().map(|m| m.mode())
 }
 
 #[test]
@@ -346,46 +311,40 @@ ro.config.knox=1
     assert_eq!(fs::metadata(&rom.userdata_img).unwrap().len(), 512 * 1024 * 1024);
     assert_eq!(fs::metadata(&rom.cache_img).unwrap().len(), 64 * 1024 * 1024);
 
-    // Verify e2fsck -n reports clean ext4 on patched system.img.
-    let fsck = Command::new("e2fsck")
-        .args(["-n"])
-        .arg(&rom.system_img)
-        .output()
-        .expect("run e2fsck -n");
-    assert!(
-        fsck.status.success(),
-        "e2fsck -n failed: {}{}",
-        String::from_utf8_lossy(&fsck.stdout),
-        String::from_utf8_lossy(&fsck.stderr)
-    );
+    // Verify all generated images load cleanly via pure-Rust ext4-view.
+    for img in [&rom.system_img, &rom.userdata_img, &rom.cache_img] {
+        let fs_view = Ext4::load_from_path(img)
+            .unwrap_or_else(|e| panic!("generated ext4 image {} is invalid: {e}", img.display()));
+        assert!(fs_view.exists("/lost+found").unwrap());
+    }
 
     // Verify injected Ranchu HALs, executable mode, egl.cfg, patched build.prop,
-    // and removed vendor GPU HALs.
-    assert_eq!(debugfs_cat(&rom.system_img, "bin/qemud"), "MOCK_QEMUD_BIN");
+    // and removed vendor GPU HALs using pure-Rust ext4-view.
+    assert_eq!(ext4_cat(&rom.system_img, "bin/qemud"), "MOCK_QEMUD_BIN");
     assert_eq!(
-        debugfs_cat(&rom.system_img, "lib/egl/libEGL_emulation.so"),
+        ext4_cat(&rom.system_img, "lib/egl/libEGL_emulation.so"),
         "MOCK_EGL_EMU"
     );
     assert_eq!(
-        debugfs_cat(&rom.system_img, "lib/egl/egl.cfg"),
+        ext4_cat(&rom.system_img, "lib/egl/egl.cfg"),
         "0 0 emulation\n"
     );
     assert!(
-        debugfs_cat(&rom.system_img, "lib/egl/libEGL_mali.so").is_empty(),
+        ext4_cat(&rom.system_img, "lib/egl/libEGL_mali.so").is_empty(),
         "conflicting Mali EGL library should be removed"
     );
     assert!(
-        debugfs_cat(&rom.system_img, "lib/hw/gralloc.exynos4.so").is_empty(),
+        ext4_cat(&rom.system_img, "lib/hw/gralloc.exynos4.so").is_empty(),
         "conflicting Exynos gralloc should be removed"
     );
 
-    let bin_mode = debugfs_stat_mode(&rom.system_img, "bin/qemud").expect("stat bin/qemud");
-    assert!(bin_mode.contains("0755"), "expected 0755 for bin/qemud, got {bin_mode}");
+    let bin_mode = ext4_mode(&rom.system_img, "bin/qemud").expect("stat bin/qemud");
+    assert_eq!(bin_mode, 0o755, "expected 0755 for bin/qemud, got {bin_mode:#o}");
     let lib_mode =
-        debugfs_stat_mode(&rom.system_img, "lib/egl/libEGL_emulation.so").expect("stat lib");
-    assert!(lib_mode.contains("0644"), "expected 0644 for lib, got {lib_mode}");
+        ext4_mode(&rom.system_img, "lib/egl/libEGL_emulation.so").expect("stat lib");
+    assert_eq!(lib_mode, 0o644, "expected 0644 for lib, got {lib_mode:#o}");
 
-    let patched_prop = debugfs_cat(&rom.system_img, "build.prop");
+    let patched_prop = ext4_cat(&rom.system_img, "build.prop");
     assert!(patched_prop.contains("ro.product.model=GT-I9300\n"));
     assert!(patched_prop.contains("ro.csc.sales_code=BTU\n"));
     assert!(patched_prop.contains("ro.kernel.qemu=1\n"));

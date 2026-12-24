@@ -67,10 +67,10 @@ impl BootMode {
     /// Returns the default framebuffer [`DisplayMode`] associated with this boot target.
     pub fn initial_display_mode(self) -> DisplayMode {
         match self {
-            BootMode::Normal => DisplayMode::BootSplash,
+            BootMode::Normal => DisplayMode::TouchWizHome,
             BootMode::OdinDownloadMode => DisplayMode::OdinDownloadMode,
-            BootMode::Recovery => DisplayMode::BootSplash,
-            BootMode::Fastboot => DisplayMode::BootSplash,
+            BootMode::Recovery => DisplayMode::TouchWizHome,
+            BootMode::Fastboot => DisplayMode::TouchWizHome,
         }
     }
 }
@@ -554,7 +554,7 @@ impl EmuController {
             st.started_at = Instant::now();
             st.logs.clear();
             st.status = EmuStatus::Starting;
-            st.display_mode = DisplayMode::BootSplash;
+            st.display_mode = DisplayMode::TouchWizHome;
             st.active_preset = Some(preset);
             st.firmware_label = Some(format!(
                 "{} {}",
@@ -676,7 +676,7 @@ impl EmuController {
             st.started_at = Instant::now();
             st.logs.clear();
             st.status = EmuStatus::Starting;
-            st.display_mode = DisplayMode::BootSplash;
+            st.display_mode = DisplayMode::TouchWizHome;
             st.push(
                 LogLevel::Info,
                 "wizard",
@@ -1279,7 +1279,7 @@ impl EmuController {
     /// Renders the current display mode into a framebuffer of size `width × height`.
     ///
     /// When a live Android TouchWiz VM is attached, returns its latest ADB framebuffer once
-    /// frame 1 has arrived, or `DisplayMode::BootSplash` during early boot.
+    /// frame 1 has arrived, or a clean blank `DisplayMode::TouchWizHome` screen during early boot.
     /// When a live QEMU VM is attached, returns its latest streamed VNC framebuffer directly.
     pub fn render_framebuffer(&self, width: u32, height: u32) -> Option<Framebuffer> {
         if let Some(vm) = &self.android_vm {
@@ -1289,7 +1289,7 @@ impl EmuController {
             }
             let st = self.lock_state();
             let preset = st.active_preset.as_ref()?;
-            return Some(DisplayMode::BootSplash.render_with_meta(
+            return Some(DisplayMode::TouchWizHome.render_with_meta(
                 preset,
                 width,
                 height,
@@ -1345,7 +1345,7 @@ fn build_boot_sequence(preset: &DevicePreset, config: &EmuLaunchConfig) -> Vec<B
                 "{bl} stage-1 initialized ({}, {} {} cores)",
                 preset.soc, preset.cpu, preset.cores
             ),
-            Some(DisplayMode::BootSplash),
+            Some(DisplayMode::TouchWizHome),
         ),
         (
             LogLevel::Info,

@@ -22,8 +22,8 @@ pub use android::{
     rom_search_dirs,
 };
 pub use emu_console::{
-    EmuConsoleClient, decode_png_to_framebuffer, format_gsm_cmd, format_key_cmd, format_sms_cmd,
-    format_touch_cmd, x11_keysym_to_evdev,
+    EmuConsoleClient, decode_png_to_framebuffer, decode_png_to_rgba, format_gsm_cmd, format_key_cmd,
+    format_sms_cmd, format_touch_cmd, x11_keysym_to_evdev,
 };
 pub use framebuffer::{DisplayMode, Framebuffer};
 pub use grpc_emu::{
@@ -176,7 +176,6 @@ mod tests {
         for mode in [
             DisplayMode::PoweredOff,
             DisplayMode::OdinDownloadMode,
-            DisplayMode::BootSplash,
             DisplayMode::TouchWizHome,
         ] {
             let fb_s3 = mode.render(&s3, 320, 568);
@@ -187,12 +186,21 @@ mod tests {
             assert_eq!(fb_y.byte_len(), 240 * 320 * 4);
         }
 
-        // Boot splash and TouchWiz home should differ significantly.
-        let boot = DisplayMode::BootSplash.render(&s3, 240, 320);
-        let home = DisplayMode::TouchWizHome.render(&s3, 240, 320);
-        assert_ne!(boot.pixels, home.pixels);
+        // Non-live Android mode is a clean blank screen: no fabricated splash/TouchWiz UI and
+        // distinct from both Odin Download Mode and the Powered Off state.
+        let blank = DisplayMode::TouchWizHome.render(&s3, 240, 320);
+        assert!(
+            blank
+                .pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|px| *px == [3, 4, 6, 255])
+        );
+        let odin = DisplayMode::OdinDownloadMode.render(&s3, 240, 320);
+        assert_ne!(odin.pixels, blank.pixels);
         let off = DisplayMode::PoweredOff.render(&s3, 240, 320);
-        assert_ne!(off.pixels, boot.pixels);
+        assert_ne!(off.pixels, blank.pixels);
     }
 
     #[test]

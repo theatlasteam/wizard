@@ -2,6 +2,7 @@
 
 mod format;
 mod logo;
+mod mockups;
 mod state;
 mod theme;
 mod views;

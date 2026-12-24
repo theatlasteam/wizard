@@ -11,6 +11,7 @@ pub mod bootimg;
 pub mod extract;
 pub mod odin;
 pub mod pit;
+pub mod pure_fs;
 pub mod sparse;
 pub mod transplant;
 pub mod universal;

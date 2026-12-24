@@ -6,7 +6,8 @@ use rune_kit::{
 use wizard_emu::{AndroidRomSpec, DevicePreset, DisplayMode};
 
 use crate::format::{accent_badge, format_ram, preset_accent_color};
-use crate::state::{State, compute_screen_dims};
+use crate::mockups::{Mockup, mockup_for_model};
+use crate::state::State;
 use crate::theme::{BEZEL_PEBBLE, BEZEL_RIM, SAMSUNG_ACCENT};
 use crate::widgets::{section_heading, status_dot};
 
@@ -23,19 +24,94 @@ pub fn view(s: &State, k: &Kit) -> El {
         .child(inspector_panel(s, k, preset))
 }
 
+struct PhoneStageLayout {
+    phone_w: f32,
+    phone_h: f32,
+    /// Screen glass cutout in phone-stage points: `[x, y, width, height]`.
+    cutout: [f32; 4],
+    /// Physical Home button in phone-stage points: `[x, y, width, height]`.
+    home: [f32; 4],
+    mockup: Option<&'static Mockup>,
+}
+
+/// Target rendered phone height in points; matches the previous chassis footprint in the stage.
+const PHONE_STAGE_HEIGHT: f32 = 620.0;
+
+fn phone_stage_layout(s: &State, fb_aspect: f32) -> PhoneStageLayout {
+    if let Some(mockup) = mockup_for_model(s.active_model_code()) {
+        let phone_h = PHONE_STAGE_HEIGHT;
+        let phone_w = phone_h * mockup.width as f32 / mockup.height as f32;
+        let sx = phone_w / mockup.width as f32;
+        let sy = phone_h / mockup.height as f32;
+        let map_rect = |r: [u32; 4]| -> [f32; 4] {
+            [
+                r[0] as f32 * sx,
+                r[1] as f32 * sy,
+                r[2] as f32 * sx,
+                r[3] as f32 * sy,
+            ]
+        };
+        PhoneStageLayout {
+            phone_w,
+            phone_h,
+            cutout: map_rect(mockup.screen),
+            home: map_rect(mockup.home),
+            mockup: Some(mockup),
+        }
+    } else {
+        // Clean minimal fallback frame for devices without a clean straight-on mockup
+        // (Galaxy Y GT-S5360, Galaxy S3 Neo GT-I9301I, Galaxy Core 2 SM-G355H).
+        let screen_h = 500.0_f32;
+        let aspect = fb_aspect.clamp(0.45, 0.9);
+        let screen_w = (screen_h * aspect).round();
+        let side = 26.0_f32;
+        let top = 56.0_f32;
+        let bottom = 84.0_f32;
+        let phone_w = screen_w + side * 2.0;
+        let phone_h = screen_h + top + bottom;
+        let home_w = (screen_w * 0.34).clamp(48.0, 96.0);
+        let home_h = 24.0_f32;
+        let home_cx = side + screen_w * 0.5;
+        let home_cy = top + screen_h + bottom * 0.42;
+        PhoneStageLayout {
+            phone_w,
+            phone_h,
+            cutout: [side, top, screen_w, screen_h],
+            home: [
+                home_cx - home_w * 0.5,
+                home_cy - home_h * 0.5,
+                home_w,
+                home_h,
+            ],
+            mockup: None,
+        }
+    }
+}
+
 fn phone_stage(s: &State, k: &Kit, preset: &DevicePreset) -> El {
-    let is_live = s.is_showing_live();
     let active_rom = s.displayed_rom();
     let (src_w, src_h) = s.live_dims;
-    let aspect = if src_w > 0 && src_h > 0 && (is_live || active_rom.is_some() || preset.model == "GT-S5360") {
+    let fb_aspect = if src_w > 0 && src_h > 0 {
         src_w as f32 / src_h as f32
     } else {
         preset.aspect_ratio()
     };
+    let layout = phone_stage_layout(s, fb_aspect);
 
-    let (screen_w, screen_h) = compute_screen_dims(aspect);
-    let chassis_w = screen_w + 34.0;
-    let led_active = s.display_mode != DisplayMode::PoweredOff || is_live;
+    // Fit the framebuffer inside the mockup's screen glass, preserving its aspect ratio.
+    // The cutout itself stays at the photo's native proportions (never stretched or warped).
+    let cut_x = layout.cutout[0];
+    let cut_y = layout.cutout[1];
+    let cut_w = layout.cutout[2];
+    let cut_h = layout.cutout[3];
+    let (fit_w, fit_h) = if fb_aspect > cut_w / cut_h {
+        (cut_w, cut_w / fb_aspect)
+    } else {
+        (cut_h * fb_aspect, cut_h)
+    };
+    let fit_x = cut_x + (cut_w - fit_w) * 0.5;
+    let fit_y = cut_y + (cut_h - fit_h) * 0.5;
+
     // Use Nearest for low-res Gingerbread (240px wide, exact 3.0× integer scale at 2× HiDPI)
     // and Linear for HD captures / high-DPI Odin renders.
     let filter = if src_w <= 320 {
@@ -44,109 +120,13 @@ fn phone_stage(s: &State, k: &Kit, preset: &DevicePreset) -> El {
         ImageFilter::Linear
     };
 
-    let bezel_rgb = match active_rom.map(|r| r.model_code.as_str()) {
-        Some("SM-G355H") => [0x4D, 0x67, 0x86],
-        Some(code) if code.eq_ignore_ascii_case(&preset.model) => preset.accent_rgb(),
-        _ => preset.accent_rgb(),
-    };
-    let bezel_tint = preset_accent_color(bezel_rgb);
-    let chassis_color = Color {
-        r: (BEZEL_PEBBLE.r * 0.68 + bezel_tint.r * 0.32).min(1.0),
-        g: (BEZEL_PEBBLE.g * 0.68 + bezel_tint.g * 0.32).min(1.0),
-        b: (BEZEL_PEBBLE.b * 0.68 + bezel_tint.b * 0.32).min(1.0),
-        a: 1.0,
-    };
-
-    // Balanced 3-slot top bezel so the 60×5px earpiece speaker is dead-center at chassis_w / 2.0,
-    // aligned directly above the SAMSUNG wordmark.
-    let top_bezel = col()
-        .w_full()
-        .pt(16.0)
-        .pb(11.0)
-        .items_center()
-        .gap(8.0)
-        .child(
-            row()
-                .w_full()
-                .items_center()
-                // Left slot: Notification LED + dual proximity sensors right-aligned next to earpiece
-                .child(
-                    row()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .items_center()
-                        .justify_end()
-                        .pr(14.0)
-                        .gap(12.0)
-                        .child(
-                            el().size(7.0, 7.0)
-                                .radius(3.5)
-                                .fill(if led_active {
-                                    SAMSUNG_ACCENT
-                                } else {
-                                    Color::srgb_u8(0x1E, 0x26, 0x33)
-                                })
-                                .border(1.0, Color { a: 0.32, ..BEZEL_RIM }),
-                        )
-                        .child(
-                            row()
-                                .gap(4.0)
-                                .child(
-                                    el().size(5.0, 5.0)
-                                        .radius(2.5)
-                                        .fill(Color::srgb_u8(0x0A, 0x0D, 0x12)),
-                                )
-                                .child(
-                                    el().size(5.0, 5.0)
-                                        .radius(2.5)
-                                        .fill(Color::srgb_u8(0x0A, 0x0D, 0x12)),
-                                ),
-                        ),
-                )
-                // Center slot: Fixed 60×5px machined earpiece speaker slot
-                .child(
-                    el().size(60.0, 5.0)
-                        .radius(3.0)
-                        .fill(Color::srgb_u8(0x0E, 0x11, 0x17))
-                        .border(1.0, Color { a: 0.42, ..BEZEL_RIM }),
-                )
-                // Right slot: Front camera lens left-aligned next to earpiece
-                .child(
-                    row()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .items_center()
-                        .justify_start()
-                        .pl(14.0)
-                        .child(
-                            el().size(11.0, 11.0)
-                                .radius(5.5)
-                                .fill(Color::srgb_u8(0x0B, 0x12, 0x1F))
-                                .border(1.5, Color { a: 0.52, ..BEZEL_RIM })
-                                .center()
-                                .child(
-                                    el().size(4.0, 4.0)
-                                        .radius(2.0)
-                                        .fill(Color::srgba_u8(0x2A, 0x4F, 0x7A, 0x98)),
-                                ),
-                        ),
-                ),
-        )
-        .child(
-            text("SAMSUNG")
-                .pl(2.8)
-                .font(TextStyle::new(11.5, 750.0).tracking(2.8))
-                .color(Color::srgba_u8(0xCC, 0xDA, 0xEB, 0xE0))
-                .single_line(),
-        );
-
     let screen = el()
         .key("emu-framebuffer")
-        .size(screen_w, screen_h)
-        .radius(4.0)
+        .absolute(fit_x, fit_y)
+        .size(fit_w, fit_h)
+        .radius(3.0)
         .fill(Color::srgb_u8(0, 0, 0))
-        .border(1.0, Color::srgba_u8(0xFF, 0xFF, 0xFF, 0x16))
-        .clip_rounded(4.0)
+        .clip_rounded(3.0)
         .cursor(if s.emu.is_live_any() {
             Cursor::Pointer
         } else {
@@ -156,8 +136,8 @@ fn phone_stage(s: &State, k: &Kit, preset: &DevicePreset) -> El {
         .image_filter(filter)
         .touch_drags_at_once()
         .on_drag(move |s: &mut State, d: &mut Drag, tx| {
-            let w = if d.w > 0.0 { d.w } else { screen_w };
-            let h = if d.h > 0.0 { d.h } else { screen_h };
+            let w = if d.w > 0.0 { d.w } else { fit_w };
+            let h = if d.h > 0.0 { d.h } else { fit_h };
             let nx = (d.x / w).clamp(0.0, 1.0);
             let ny = (d.y / h).clamp(0.0, 1.0);
             tx.instant();
@@ -168,119 +148,147 @@ fn phone_stage(s: &State, k: &Kit, preset: &DevicePreset) -> El {
             }
         });
 
-    let bottom_bezel = row()
-        .w_full()
-        .pt(13.0)
-        .pb(15.0)
-        .px(18.0)
-        .items_center()
-        .justify_between()
-        // Capacitive Menu key
-        .child(
-            row()
-                .key("hw-key-menu")
-                .size(50.0, 30.0)
-                .center()
-                .radius(6.0)
-                .hover_fill(Color { r: 1.0, g: 1.0, b: 1.0, a: 0.06 })
-                .cursor(Cursor::Pointer)
-                .on_press(|s: &mut State| s.press_hardware_key("MENU"))
-                .child(
-                    text("MENU")
-                        .font(TextStyle::new(9.0, 620.0).tracking(0.9))
-                        .color(Color { a: 0.72, ..BEZEL_RIM })
-                        .single_line(),
-                ),
-        )
-        // Iconic oval physical Home pill button
-        .child(
-            row()
-                .key("hw-key-home")
-                .size(76.0, 26.0)
-                .radius(13.0)
-                .fill(Color::srgb_u8(0x0D, 0x11, 0x18))
-                .hover_fill(Color::srgb_u8(0x16, 0x1F, 0x2E))
-                .press_fill(Color::srgb_u8(0x08, 0x0B, 0x10))
-                .border(1.5, BEZEL_RIM)
-                .center()
-                .cursor(Cursor::Pointer)
-                .on_press(|s: &mut State| s.press_hardware_key("HOME"))
-                .child(
-                    el().size(28.0, 2.5)
-                        .radius(1.5)
-                        .fill(Color { a: 0.36, ..BEZEL_RIM }),
-                ),
-        )
-        // Capacitive Back key
-        .child(
-            row()
-                .key("hw-key-back")
-                .size(50.0, 30.0)
-                .center()
-                .radius(6.0)
-                .hover_fill(Color { r: 1.0, g: 1.0, b: 1.0, a: 0.06 })
-                .cursor(Cursor::Pointer)
-                .on_press(|s: &mut State| s.press_hardware_key("BACK"))
-                .child(
-                    text("BACK")
-                        .font(TextStyle::new(9.0, 620.0).tracking(0.9))
-                        .color(Color { a: 0.72, ..BEZEL_RIM })
-                        .single_line(),
-                ),
+    let mut phone = el().size(layout.phone_w, layout.phone_h);
+    if let Some(mockup) = layout.mockup {
+        // Clean straight-on render: draw at its native aspect ratio, with no skew or warp.
+        phone = phone.child(
+            el().absolute(0.0, 0.0)
+                .size(layout.phone_w, layout.phone_h)
+                .pixels(mockup.pixels())
+                .image_filter(ImageFilter::Linear),
         );
-
-    let chassis = col()
-        .w(chassis_w)
-        .radius(34.0)
-        .continuous_corners()
-        .fill(chassis_color)
-        .border(1.5, Color { a: 0.85, ..BEZEL_RIM })
-        .shadow(24.0, 58.0, Color { r: 0.0, g: 0.0, b: 0.0, a: 0.68 })
-        .items_center()
-        .child(top_bezel)
-        .child(screen)
-        .child(bottom_bezel);
-
-    // Authentic Samsung dual Volume Rocker (VOL+ / 2px gap / VOL−) on left edge + Power on right edge.
-    let phone_with_side_keys = row()
-        .items_center()
-        .child(
-            col()
-                .pb(128.0)
-                .gap(2.0)
-                .child(
-                    el().key("hw-key-vol-up")
-                        .size(4.0, 34.0)
-                        .corners([3.0, 0.0, 0.0, 1.0])
-                        .fill(Color { a: 0.85, ..BEZEL_RIM })
-                        .hover_fill(SAMSUNG_ACCENT)
-                        .cursor(Cursor::Pointer)
-                        .on_press(|s: &mut State| s.press_hardware_key("VOL+")),
-                )
-                .child(
-                    el().key("hw-key-vol-down")
-                        .size(4.0, 34.0)
-                        .corners([1.0, 0.0, 0.0, 3.0])
-                        .fill(Color { a: 0.85, ..BEZEL_RIM })
-                        .hover_fill(SAMSUNG_ACCENT)
-                        .cursor(Cursor::Pointer)
-                        .on_press(|s: &mut State| s.press_hardware_key("VOL-")),
-                ),
-        )
-        .child(chassis)
-        .child(
-            col()
-                .pb(176.0)
-                .child(
-                    el().key("hw-key-power")
-                        .size(4.0, 48.0)
-                        .corners([0.0, 3.0, 3.0, 0.0])
-                        .fill(Color { a: 0.85, ..BEZEL_RIM })
-                        .hover_fill(SAMSUNG_ACCENT)
-                        .cursor(Cursor::Pointer)
-                        .on_press(|s: &mut State| s.press_hardware_key("POWER")),
-                ),
+    } else {
+        // Minimal procedural bezel for models without a clean mockup. No invented logos or art.
+        let bezel_rgb = match active_rom.map(|r| r.model_code.as_str()) {
+            Some("SM-G355H") => [0x4D, 0x67, 0x86],
+            _ => preset.accent_rgb(),
+        };
+        let tint = preset_accent_color(bezel_rgb);
+        let body = Color {
+            r: (BEZEL_PEBBLE.r * 0.72 + tint.r * 0.28).min(1.0),
+            g: (BEZEL_PEBBLE.g * 0.72 + tint.g * 0.28).min(1.0),
+            b: (BEZEL_PEBBLE.b * 0.72 + tint.b * 0.28).min(1.0),
+            a: 1.0,
+        };
+        phone = phone.child(
+            el().absolute(0.0, 0.0)
+                .size(layout.phone_w, layout.phone_h)
+                .radius(layout.phone_h * 0.075)
+                .continuous_corners()
+                .fill(body)
+                .border(1.5, Color { a: 0.85, ..BEZEL_RIM })
+                .shadow(24.0, 58.0, Color { r: 0.0, g: 0.0, b: 0.0, a: 0.68 }),
         );
+    }
+    phone = phone.child(screen);
+
+    // Hardware key hit targets overlaid on the real hardware positions. They stay invisible
+    // until hovered so the clean mockup stays unobstructed, and remain keyboard/panel accessible.
+    let key_overlay = |key: &'static str,
+                       x: f32,
+                       y: f32,
+                       w: f32,
+                       h: f32,
+                       code: &'static str,
+                       radius: f32|
+     -> El {
+        row()
+            .key(key)
+            .absolute(x, y)
+            .size(w, h)
+            .radius(radius)
+            .hover_fill(Color { r: 1.0, g: 1.0, b: 1.0, a: 0.10 })
+            .press_fill(Color { r: 1.0, g: 1.0, b: 1.0, a: 0.18 })
+            .cursor(Cursor::Pointer)
+            .on_press(move |s: &mut State| s.press_hardware_key(code))
+    };
+
+    // Physical Home button (expanded slightly for comfortable hit testing).
+    let home_pad_x = layout.home[2] * 0.12;
+    let home_pad_y = (layout.home[3] * 0.45).max(4.0);
+    let home_x = (layout.home[0] - home_pad_x).max(0.0);
+    let home_y = (layout.home[1] - home_pad_y).max(0.0);
+    let home_w = (layout.home[2] + home_pad_x * 2.0).min(layout.phone_w - home_x);
+    let home_h = (layout.home[3] + home_pad_y * 2.0)
+        .max(30.0)
+        .min(layout.phone_h - home_y);
+    let home_cy = layout.home[1] + layout.home[3] * 0.5;
+
+    // Capacitive Menu (left) and Back (right) keys beside the Home button.
+    let cap_w = (cut_w * 0.24).clamp(44.0, 84.0);
+    let cap_h = home_h;
+    let menu_cx = cut_x + cut_w * 0.16;
+    let back_cx = cut_x + cut_w * 0.84;
+    let menu_x = (menu_cx - cap_w * 0.5).max(0.0);
+    let back_x = (back_cx - cap_w * 0.5).min(layout.phone_w - cap_w);
+    let cap_y = (home_cy - cap_h * 0.5).max(0.0);
+
+    phone = phone
+        .child(key_overlay(
+            "hw-key-menu",
+            menu_x,
+            cap_y,
+            cap_w,
+            cap_h,
+            "MENU",
+            8.0,
+        ))
+        .child(key_overlay(
+            "hw-key-home",
+            home_x,
+            home_y,
+            home_w,
+            home_h,
+            "HOME",
+            home_h * 0.45,
+        ))
+        .child(key_overlay(
+            "hw-key-back",
+            back_x,
+            cap_y,
+            cap_w,
+            cap_h,
+            "BACK",
+            8.0,
+        ));
+
+    // Side Volume rocker (left) and Power (right) hit targets on the bezel edges.
+    let side_w = 16.0_f32;
+    let left_x = (cut_x - side_w).max(0.0);
+    let right_x = (cut_x + cut_w).min(layout.phone_w - side_w);
+    let vol_h = (layout.phone_h * 0.078).clamp(30.0, 52.0);
+    let vol_plus_y = layout.phone_h * 0.29;
+    let vol_minus_y = vol_plus_y + vol_h + 4.0;
+    let power_h = (layout.phone_h * 0.10).clamp(36.0, 64.0);
+    let power_y = layout.phone_h * 0.31;
+    phone = phone
+        .child(key_overlay(
+            "hw-key-vol-up",
+            left_x,
+            vol_plus_y,
+            side_w,
+            vol_h,
+            "VOL+",
+            4.0,
+        ))
+        .child(key_overlay(
+            "hw-key-vol-down",
+            left_x,
+            vol_minus_y,
+            side_w,
+            vol_h,
+            "VOL-",
+            4.0,
+        ))
+        .child(key_overlay(
+            "hw-key-power",
+            right_x,
+            power_y,
+            side_w,
+            power_h,
+            "POWER",
+            4.0,
+        ));
 
     let caption = if let Some(rom) = active_rom {
         format!(
@@ -316,7 +324,7 @@ fn phone_stage(s: &State, k: &Kit, preset: &DevicePreset) -> El {
         .fill(k.c.page)
         .center()
         .gap(18.0)
-        .child(phone_with_side_keys)
+        .child(phone)
         .child(
             text(caption)
                 .font(TextStyle::new(11.5, 450.0).mono().features("'tnum' 1"))
@@ -619,10 +627,9 @@ fn inspector_panel(s: &State, k: &Kit, preset: &DevicePreset) -> El {
             )
     } else {
         let mode_idx = match s.display_mode {
-            DisplayMode::TouchWizHome => 0,
-            DisplayMode::OdinDownloadMode => 1,
-            DisplayMode::BootSplash => 2,
-            DisplayMode::PoweredOff => 3,
+            DisplayMode::OdinDownloadMode => Some(0),
+            DisplayMode::PoweredOff => Some(1),
+            DisplayMode::TouchWizHome => None,
         };
         let mut mode_kit = k.clone();
         mode_kit.ty.text_xsmall_medium = TextStyle::new(11.0, 520.0);
@@ -636,7 +643,6 @@ fn inspector_panel(s: &State, k: &Kit, preset: &DevicePreset) -> El {
         });
         let protocol_val = match s.display_mode {
             DisplayMode::OdinDownloadMode => "Odin v3.10 USB",
-            DisplayMode::BootSplash => "S-Boot Framebuffer",
             DisplayMode::TouchWizHome => "VirtIO-GPU Preview",
             DisplayMode::PoweredOff => "PMIC Standby",
         };
@@ -647,15 +653,13 @@ fn inspector_panel(s: &State, k: &Kit, preset: &DevicePreset) -> El {
             .gap(8.0)
             .child(section_heading(k, "DISPLAY"))
             .child(
-                SegmentedControl::new(&["TouchWiz", "Odin", "Splash", "Off"], Some(mode_idx))
+                SegmentedControl::new(&["Odin", "Off"], mode_idx)
                     .key("display-mode-seg")
                     .label("Display mode")
                     .width(None)
                     .on_pick(|s: &mut State, idx: usize, _tx| {
                         let next = match idx {
-                            0 => DisplayMode::TouchWizHome,
-                            1 => DisplayMode::OdinDownloadMode,
-                            2 => DisplayMode::BootSplash,
+                            0 => DisplayMode::OdinDownloadMode,
                             _ => DisplayMode::PoweredOff,
                         };
                         s.set_display_mode(next);
@@ -861,8 +865,7 @@ fn runtime_command_section(
     } else {
         let mode_flag = match s.display_mode {
             DisplayMode::OdinDownloadMode => "androidboot.mode=download",
-            DisplayMode::BootSplash => "androidboot.mode=normal",
-            DisplayMode::TouchWizHome => "androidboot.mode=recovery",
+            DisplayMode::TouchWizHome => "androidboot.mode=normal",
             DisplayMode::PoweredOff => "power.state=off",
         };
         let machine = match preset.arch {

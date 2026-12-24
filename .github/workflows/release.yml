@@ -191,9 +191,8 @@ jobs:
           the matching AOSP Ranchu kernel/HAL base, transplants the image, and boots TouchWiz
           in the background with live progress!
 
-          Note (Linux): first-time auto-transplanting raw .tar.md5/.zip images requires
-          e2fsprogs and mtools installed on PATH. Pre-transplanted folders in roms/ work
-          everywhere without extra tools.
+          Note: Transplanting is pure Rust — no e2fsprogs or mtools install is required on
+          Linux, Windows, or macOS. Pre-transplanted folders in roms/ work everywhere too.
           EOF
           cp "${CARGO_TARGET_DIR}/${{ matrix.target }}/release/wizard${{ matrix.bin_ext }}" "$stage/"
           chmod +x "$stage/wizard${{ matrix.bin_ext }}"
@@ -229,7 +228,8 @@ jobs:
             "the matching AOSP Ranchu kernel/HAL base, transplants the image, and boots TouchWiz"
             "in the background with live progress!"
             ""
-            "Note: Pre-transplanted ROM folders in roms/ also continue to work everywhere."
+            "Note: Transplanting is pure Rust - no e2fsprogs or mtools install is required."
+            "Pre-transplanted ROM folders in roms/ also continue to work everywhere."
           ) | Set-Content -Path (Join-Path $stage "firmware\README.txt") -Encoding UTF8
           $binPath = Join-Path $env:CARGO_TARGET_DIR "${{ matrix.target }}\release\wizard${{ matrix.bin_ext }}"
           Copy-Item $binPath $stage
@@ -359,7 +359,7 @@ jobs:
             echo "- Transplants and caches the ROM in the background with live UI progress"
             echo "- Immediately boots TouchWiz once ready"
             echo ""
-            echo "> **Linux note:** First-time auto-transplanting raw \`.tar.md5\`/\`.zip\` images requires \`e2fsprogs\` and \`mtools\`. Pre-transplanted ROM folders in \`roms/\` continue to work everywhere."
+            echo "> **Pure-Rust transplant:** FAT/RFS extraction and ext4 reading, rebuilding, and image creation run entirely in Rust on Linux, Windows, and macOS — no \`e2fsprogs\` or \`mtools\` install required. Pre-transplanted ROM folders in \`roms/\` continue to work everywhere."
             echo ""
             echo "### Self-Contained Runtime"
             echo "Every release archive bundles a stripped portable \`runtime/\` directory containing:"

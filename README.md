@@ -140,7 +140,7 @@ Getting untouched stock Samsung firmware from 2011–2014 to boot cleanly on a m
 
 | Crate | Responsibility |
 | :--- | :--- |
-| [`crates/wizard-fw`](crates/wizard-fw) | Odin `.tar` / `.tar.md5` / `.zip` unpacker, MD5 trailer verifier, Android `boot.img` &amp; sparse image (`0xED26FF3A`) parsers, Samsung PIT reader, RFS symlink decoder (`0x99 0x86 0xa7 0xdf`), and TouchWiz ROM transplant pipeline |
+| [`crates/wizard-fw`](crates/wizard-fw) | Odin `.tar` / `.tar.md5` / `.zip` unpacker, MD5 trailer verifier, Android `boot.img` &amp; sparse image (`0xED26FF3A`) parsers, Samsung PIT reader, pure-Rust FAT/RFS extractor, ext4 reader/builder, RFS symlink decoder (`0x99 0x86 0xa7 0xdf`), and TouchWiz ROM transplant pipeline |
 | [`crates/wizard-emu`](crates/wizard-emu) | Samsung device preset catalog (`GT-I9300`, `GT-I9500`, `SM-G900F`, `SM-G930F`, `GT-I9301I`, `GT-S5360`), managed `qemu-system-arm` / `qemu-system-aarch64` &amp; Ranchu launcher, Emulator Console PNG host-GPU streamer, raw ADB `framebuffer:` streamer, QMP/VNC clients, and pure-Rust RGBA8 Odin Download Mode renderer |
 | [`crates/wizard-app`](crates/wizard-app) | Native GPU desktop studio built with `anomalyco/rune` + `rune-kit`, featuring the 3-ROM TouchWiz switcher, proportional `IMAGE LAYOUT` inspector, filtered serial/`logcat` console, live input forwarding, and built-in headless `--snap` PNG renderer |
 | [`crates/wizard-guest`](crates/wizard-guest) | Standalone static ARM64 Linux framebuffer guest shell (`wizard-guest-ui`) for headless QEMU bring-up and diagnostics |
@@ -174,7 +174,7 @@ WIZard auto-discovers everything portably across Linux, Windows, and macOS:
 4. Open WIZard, select the firmware in **Emulator** (`ODIN` badge) or **Firmware**, and click **Boot** — WIZard runs in the background to extract, unsparse, download the matching AOSP Ranchu kernel/HAL base, transplant it, and boot TouchWiz automatically.
 
 > **Notes:**
-> - **Linux first-time auto-transplant:** install `e2fsprogs` and `mtools` (`debugfs`, `e2fsck`, `resize2fs`, `mke2fs`, `mcopy`, etc.) to unpack and patch raw `.tar.md5` / `.zip` system images on first boot.
+> - **Pure-Rust auto-transplant:** unpacking RFS/FAT images and reading, rebuilding, and creating ext4 partition images (`system.img`, `userdata.img`, `cache.img`) runs entirely in Rust on Linux, Windows, and macOS — **no `e2fsprogs` or `mtools` install required**.
 > - **Pre-transplanted ROM folders** dropped into `roms/` also continue to work everywhere with zero transplant step.
 > - Proprietary Samsung ROMs are **not** included in release archives — bring your own Odin `.tar.md5` / `.zip` firmware.
 
@@ -184,7 +184,7 @@ WIZard auto-discovers everything portably across Linux, Windows, and macOS:
 
 - **Rust `1.99.1`** (pinned in [`rust-toolchain.toml`](rust-toolchain.toml) with `clippy` and `rustfmt`)
 - **Android SDK Emulator** (`qemu-system-armel-headless` / `emulator`) and **`adb`** (or a portable `runtime/` folder next to the binary)
-- **`mtools`** &amp; **`e2fsprogs`** (for RFS/ext4 image extraction and transplanting)
+- **No external `e2fsprogs` or `mtools` required** — FAT/RFS extraction and ext4 reading, rebuilding, and creation are implemented in pure Rust
 - Your own Samsung Odin firmware archives (`.tar.md5` / `.zip`)
 
 ### Build &amp; Run

@@ -11,7 +11,8 @@ use crate::presets::DevicePreset;
 pub enum DisplayMode {
     PoweredOff,
     OdinDownloadMode,
-    BootSplash,
+    /// Android UI / live TouchWiz state. Without a live or captured framebuffer this renders a
+    /// clean blank screen instead of fabricated TouchWiz artwork.
     TouchWizHome,
 }
 
@@ -21,7 +22,6 @@ impl DisplayMode {
         match self {
             DisplayMode::PoweredOff => "Powered Off",
             DisplayMode::OdinDownloadMode => "Odin Download Mode",
-            DisplayMode::BootSplash => "Boot Splash",
             DisplayMode::TouchWizHome => "TouchWiz Home",
         }
     }
@@ -48,8 +48,7 @@ impl DisplayMode {
             DisplayMode::OdinDownloadMode => {
                 render_odin_download_mode(&mut fb, preset, firmware_label)
             }
-            DisplayMode::BootSplash => render_boot_splash(&mut fb, preset),
-            DisplayMode::TouchWizHome => render_touchwiz_home(&mut fb, preset, firmware_label),
+            DisplayMode::TouchWizHome => render_blank_screen(&mut fb),
         }
         fb
     }
@@ -615,271 +614,10 @@ fn render_odin_download_mode(
     fb.draw_text_centered(bar_y - (FONT_H + 4) * hint_scale, hint, hint_scale, [110, 128, 140, 255]);
 }
 
-fn render_boot_splash(fb: &mut Framebuffer, preset: &DevicePreset) {
-    let w = fb.width as i32;
-    let h = fb.height as i32;
-    fb.clear([0, 0, 0, 255]);
-
-    let margin = (w / 12).max(8);
-    let max_w = w - 2 * margin;
-    let [ar, ag, ab] = preset.accent_rgb();
-
-    // Soft Samsung blue boot halo behind the title.
-    let cx = w / 2;
-    let cy = h * 46 / 100;
-    let halo_r = (w * 36 / 100).max(28);
-    fb.fill_circle(cx, cy, halo_r, [ar.saturating_add(16), ag.saturating_add(44), ab.saturating_add(92), 95]);
-    fb.fill_circle(cx, cy, halo_r * 72 / 100, [24, 96, 192, 65]);
-    fb.fill_ring(cx, cy, halo_r * 92 / 100, halo_r * 96 / 100, [84, 158, 245, 70]);
-
-    // Corner bootloader badge.
-    let bl_tag = format!("{} // {}", preset.bootloader.to_uppercase(), preset.arch.as_str());
-    let bl_scale = fit_scale(&bl_tag, max_w, (w / 340).clamp(1, 3));
-    fb.draw_text(margin, (h / 28).max(8), &bl_tag, bl_scale, [82, 96, 114, 255]);
-
-    let brand = "SAMSUNG";
-    let brand_scale = fit_scale(brand, max_w, (w / 80).clamp(2, 10));
-    let brand_y = cy - (FONT_H * brand_scale) / 2 - (h / 18);
-    fb.draw_text_centered(brand_y, brand, brand_scale, [246, 248, 252, 255]);
-
-    let name_scale = fit_scale(&preset.name, max_w, (w / 150).clamp(1, 6));
-    let name_y = brand_y + (FONT_H + 6) * brand_scale;
-    fb.draw_text_centered(name_y, &preset.name, name_scale, [202, 218, 238, 255]);
-
-    let model_scale = fit_scale(&preset.model, max_w, (w / 220).clamp(1, 4));
-    let model_y = name_y + (FONT_H + 4) * name_scale;
-    fb.draw_text_centered(model_y, &preset.model, model_scale, [132, 148, 168, 255]);
-
-    // Bottom "Powered by android" caption with mini green badge.
-    let foot = "Powered by android";
-    let foot_scale = fit_scale(foot, max_w, (w / 250).clamp(1, 4));
-    let foot_y = h - (h / 10).max(20);
-    fb.draw_text_centered(foot_y, foot, foot_scale, [188, 198, 208, 255]);
-
-    let mini = (w / 18).clamp(16, 36);
-    fb.draw_android_robot(
-        w / 2,
-        foot_y - mini * 65 / 100 - 4,
-        mini,
-        [124, 194, 66, 255],
-        [0, 0, 0, 255],
-    );
-}
-
-fn render_touchwiz_home(
-    fb: &mut Framebuffer,
-    preset: &DevicePreset,
-    firmware_label: Option<&str>,
-) {
-    let w = fb.width as i32;
-    let h = fb.height as i32;
-    let [ar, ag, ab] = preset.accent_rgb();
-
-    // Rich Nature UX water-blue gradient wallpaper tinted with device accent.
-    let top = [
-        ar.saturating_add(14),
-        ag.saturating_add(64),
-        ab.saturating_add(118),
-        255,
-    ];
-    let mid = [18, 118, 178, 255];
-    let bot = [
-        ar.saturating_add(6),
-        ag.saturating_add(28),
-        ab.saturating_add(52),
-        255,
-    ];
-    fb.fill_gradient_v(0, 0, w, h * 55 / 100, top, mid);
-    fb.fill_gradient_v(0, h * 55 / 100, w, h - h * 55 / 100, mid, bot);
-
-    // Classic TouchWiz water ripple rings.
-    let rip_cx = w * 62 / 100;
-    let rip_cy = h * 46 / 100;
-    for i in 1..=5 {
-        let r = w * i / 7;
-        let alpha = (34 - i * 5).max(8) as u8;
-        fb.fill_ring(rip_cx, rip_cy, r, r + (w / 120).max(2), [170, 234, 255, alpha]);
-    }
-    fb.fill_circle(w * 20 / 100, h * 26 / 100, w / 4, [110, 210, 255, 22]);
-
-    // Status bar.
-    let bar_h = (h / 24).clamp(16, 40);
-    fb.fill_rect(0, 0, w, bar_h, [0, 0, 0, 115]);
-    let sb_scale = (bar_h / 14).clamp(1, 3);
-    let sb_text_y = (bar_h - FONT_H * sb_scale) / 2;
-    let margin = (w / 24).max(6);
-
-    // Signal bars & battery icon.
-    let mut sx = w - margin - (sb_scale * 24).max(16);
-    for i in 0..4 {
-        let bh = ((i + 1) * bar_h / 8).max(3);
-        let bw = (sb_scale * 2).max(2);
-        fb.fill_rect(
-            sx + i * (bw + 2),
-            bar_h - (bar_h / 5) - bh,
-            bw,
-            bh,
-            [236, 244, 252, 235],
-        );
-    }
-    sx = w - margin - (sb_scale * 12).max(10);
-    let bat_w = (sb_scale * 10).max(8);
-    let bat_h = (bar_h * 52 / 100).max(6);
-    let bat_y = (bar_h - bat_h) / 2;
-    fb.stroke_rect(sx, bat_y, bat_w, bat_h, 1, [240, 248, 255, 230]);
-    fb.fill_rect(sx + 2, bat_y + 2, (bat_w - 4).max(2), (bat_h - 4).max(2), [92, 224, 112, 255]);
-    fb.draw_text(margin, sb_text_y, "12:45", sb_scale, [244, 248, 255, 255]);
-
-    // AccuWeather-style clock/weather widget card.
-    let card_x = margin;
-    let card_y = bar_h + (h / 20).max(10);
-    let card_w = w - 2 * margin;
-    let card_h = (h * 18 / 100).max(48);
-    fb.fill_rounded_rect(card_x, card_y, card_w, card_h, (w / 32).max(6), [12, 24, 42, 108]);
-    fb.fill_rounded_rect(card_x, card_y, card_w, 2, 1, [255, 255, 255, 45]);
-
-    let clock_scale = fit_scale("12:45", card_w * 58 / 100, (w / 70).clamp(2, 9));
-    let clock_x = card_x + (card_w / 14).max(8);
-    let clock_y = card_y + (card_h * 22 / 100);
-    fb.draw_text(clock_x, clock_y, "12:45", clock_scale, [250, 252, 255, 255]);
-
-    let date_scale = fit_scale("Mon, Dec 24", card_w * 58 / 100, (w / 220).clamp(1, 4));
-    fb.draw_text(
-        clock_x,
-        clock_y + (FONT_H + 4) * clock_scale,
-        "Mon, Dec 24",
-        date_scale,
-        [208, 228, 248, 240],
-    );
-
-    // Sun + cloud weather glyph on right side of widget.
-    let wx = card_x + card_w * 78 / 100;
-    let wy = card_y + card_h * 38 / 100;
-    let sun_r = (card_h / 5).max(8);
-    fb.fill_circle(wx, wy, sun_r, [255, 212, 76, 255]);
-    fb.fill_circle(wx + sun_r * 5 / 10, wy + sun_r * 4 / 10, sun_r * 7 / 10, [242, 248, 255, 245]);
-    fb.fill_circle(wx - sun_r * 2 / 10, wy + sun_r * 5 / 10, sun_r * 6 / 10, [232, 242, 252, 245]);
-
-    let temp_text = "21C";
-    let temp_scale = fit_scale(temp_text, card_w / 3, (w / 190).clamp(1, 4));
-    fb.draw_text(
-        wx - Framebuffer::measure_text_width(temp_text, temp_scale) / 2,
-        card_y + card_h * 72 / 100,
-        temp_text,
-        temp_scale,
-        [244, 248, 255, 255],
-    );
-
-    // Google-style pill search bar.
-    let search_y = card_y + card_h + (h / 36).max(6);
-    let search_h = (h / 20).clamp(18, 44);
-    fb.fill_rounded_rect(
-        margin,
-        search_y,
-        card_w,
-        search_h,
-        search_h / 2,
-        [245, 249, 255, 215],
-    );
-    let g_scale = (search_h / 18).clamp(1, 3);
-    let search_label = firmware_label.unwrap_or(&preset.touchwiz_version);
-    let sl_scale = fit_scale(search_label, card_w - margin * 2, g_scale);
-    fb.draw_text(
-        margin + search_h / 2,
-        search_y + (search_h - FONT_H * sl_scale) / 2,
-        search_label,
-        sl_scale,
-        [44, 62, 84, 235],
-    );
-
-    // 4x2 App icon grid.
-    let dock_h = (h * 13 / 100).max(34);
-    let dock_y = h - dock_h;
-    let grid_top = search_y + search_h + (h / 22).max(10);
-    let grid_bottom = dock_y - (h / 18).max(14);
-    let grid_h = (grid_bottom - grid_top).max(40);
-
-    let apps: [(&str, [u8; 4]); 8] = [
-        ("Camera", [66, 78, 96, 255]),
-        ("Gallery", [235, 168, 52, 255]),
-        ("Music", [228, 72, 108, 255]),
-        ("Internet", [38, 148, 238, 255]),
-        ("Files", [236, 184, 62, 255]),
-        ("Clock", [88, 112, 224, 255]),
-        ("Store", [48, 196, 128, 255]),
-        ("Settings", [112, 126, 142, 255]),
-    ];
-
-    let cols = 4;
-    let rows = 2;
-    let cell_w = card_w / cols;
-    let cell_h = grid_h / rows;
-    let icon_size = (cell_w * 58 / 100).min(cell_h * 56 / 100).max(18);
-    let icon_r = (icon_size / 4).max(4);
-    let label_scale = (w / 320).clamp(1, 3);
-
-    for (idx, (label, color)) in apps.iter().enumerate() {
-        let col = (idx % cols as usize) as i32;
-        let row = (idx / cols as usize) as i32;
-        let ix = margin + col * cell_w + (cell_w - icon_size) / 2;
-        let iy = grid_top + row * cell_h + (cell_h - icon_size) / 3;
-
-        // Soft drop shadow + glossy rounded square icon.
-        fb.fill_rounded_rect(ix + 1, iy + 2, icon_size, icon_size, icon_r, [0, 0, 0, 75]);
-        fb.fill_rounded_rect(ix, iy, icon_size, icon_size, icon_r, *color);
-        fb.fill_rounded_rect(
-            ix + 2,
-            iy + 2,
-            icon_size - 4,
-            icon_size / 3,
-            icon_r / 2,
-            [255, 255, 255, 48],
-        );
-
-        // Simple centered white emblem dot/glyph inside each icon.
-        let inner = (icon_size / 5).max(3);
-        fb.fill_circle(ix + icon_size / 2, iy + icon_size / 2, inner, [255, 255, 255, 210]);
-
-        let ls = fit_scale(label, cell_w - 4, label_scale);
-        let lw = Framebuffer::measure_text_width(label, ls);
-        fb.draw_text(
-            margin + col * cell_w + (cell_w - lw) / 2,
-            iy + icon_size + (label_scale * 3).max(3),
-            label,
-            ls,
-            [242, 248, 255, 240],
-        );
-    }
-
-    // Home screen page indicator dots.
-    let dot_y = dock_y - (h / 32).max(9);
-    let dot_r = (w / 110).clamp(2, 5);
-    for i in -1..=1 {
-        let color = if i == 0 {
-            [255, 255, 255, 235]
-        } else {
-            [255, 255, 255, 92]
-        };
-        fb.fill_circle(w / 2 + i * (dot_r * 5), dot_y, dot_r, color);
-    }
-
-    // Translucent bottom TouchWiz dock bar.
-    fb.fill_rect(0, dock_y, w, dock_h, [8, 16, 28, 128]);
-    fb.fill_rect(0, dock_y, w, 1, [255, 255, 255, 58]);
-    let dock_apps: [[u8; 4]; 4] = [
-        [62, 198, 92, 255],  // Phone
-        [242, 142, 42, 255], // Contacts
-        [246, 196, 48, 255], // Messages
-        [52, 148, 238, 255], // Apps
-    ];
-    let d_icon = icon_size.min(dock_h * 62 / 100).max(16);
-    for (idx, color) in dock_apps.iter().enumerate() {
-        let col = idx as i32;
-        let dx = margin + col * cell_w + (cell_w - d_icon) / 2;
-        let dy = dock_y + (dock_h - d_icon) / 2;
-        fb.fill_rounded_rect(dx, dy, d_icon, d_icon, d_icon / 4, *color);
-        fb.fill_circle(dx + d_icon / 2, dy + d_icon / 2, (d_icon / 5).max(2), [255, 255, 255, 215]);
-    }
+fn render_blank_screen(fb: &mut Framebuffer) {
+    // Clean blank glass with no fabricated UI or branding. Real TouchWiz content always comes
+    // from the live framebuffer or a captured ROM preview; this is only the idle/off preview.
+    fb.clear([3, 4, 6, 255]);
 }
 
 const FONT_W: i32 = 5;

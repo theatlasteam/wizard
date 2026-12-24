@@ -11,3 +11,5 @@ md-5.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+ext4-view.workspace = true
+fatfs.workspace = true
