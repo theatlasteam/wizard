@@ -578,15 +578,34 @@ impl State {
         let live = self.emu.is_live_any();
         if live && !next_status.is_active() {
             let was_android = self.emu.is_android_touchwiz();
+            let crash_reason = self
+                .emu
+                .logs()
+                .iter()
+                .rev()
+                .find(|l| l.level == LogLevel::Error || l.source == "qemu-err")
+                .map(|l| l.message.trim().to_string())
+                .filter(|m| !m.is_empty());
             self.emu.stop();
             self.reset_live_fields();
             self.display_mode = DisplayMode::PoweredOff;
             self.sync_from_emu();
             self.refresh_framebuffer();
-            self.last_key_note = if was_android {
-                "Android TouchWiz VM exited".to_string()
-            } else {
-                "Live QEMU VM exited".to_string()
+            self.last_key_note = match crash_reason {
+                Some(reason) => {
+                    let short: String = reason.chars().take(120).collect();
+                    let suffix = if reason.chars().count() > 120 { "…" } else { "" };
+                    format!(
+                        "{}: {short}{suffix}",
+                        if was_android {
+                            "Android VM exited"
+                        } else {
+                            "QEMU VM exited"
+                        }
+                    )
+                }
+                None if was_android => "Android TouchWiz VM exited".to_string(),
+                None => "Live QEMU VM exited".to_string(),
             };
             return true;
         }

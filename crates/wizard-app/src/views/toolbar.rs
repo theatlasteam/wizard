@@ -1,4 +1,4 @@
-use rune::{Color, El, TextStyle, el, row, text};
+use rune::{ChromeInsets, Color, El, TextStyle, el, row, text};
 use rune_kit::{Button, ButtonSkin, ButtonVariant, ControlSize, Kit, SegmentedControl, SegmentedMetrics};
 use wizard_emu::EmuStatus;
 
@@ -6,7 +6,7 @@ use crate::logo::wizard_logo;
 use crate::state::{Screen, State};
 use crate::widgets::status_indicator;
 
-pub fn view(s: &State, k: &Kit) -> El {
+pub fn view(s: &State, k: &Kit, insets: ChromeInsets) -> El {
     let is_live = s.is_showing_live();
     let is_running_emu = matches!(
         s.emu_status,
@@ -83,8 +83,10 @@ pub fn view(s: &State, k: &Kit) -> El {
         .key("toolbar")
         .w_full()
         .h(50.0)
-        .px(18.0)
+        .pl(18.0 + insets.leading)
+        .pr(18.0 + insets.trailing)
         .items_center()
+        .window_drag()
         .fill(k.c.bg_deep)
         .child(brand)
         .child(el().center().child(tabs))
