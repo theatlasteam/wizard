@@ -248,9 +248,66 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  build-android:
+    name: Build (wizard-android-arm64-v8a)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    continue-on-error: true
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.99.1
+          targets: aarch64-linux-android
+
+      - name: Cache Cargo dependencies and build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: aarch64-linux-android
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Gradle 8.14.3
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.14.3"
+
+      - name: Install Android SDK components (API 35, build-tools 35.0.0, NDK r28)
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_HOME=${SDK}" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=${SDK}" >> "$GITHUB_ENV"
+          SDKMANAGER="${SDK}/cmdline-tools/latest/bin/sdkmanager"
+          yes | "${SDKMANAGER}" --licenses >/dev/null || true
+          "${SDKMANAGER}" "platforms;android-35" "build-tools;35.0.0" "ndk;28.2.13676358"
+
+      - name: Build and verify signed arm64-v8a release APK
+        run: |
+          set -euo pipefail
+          chmod +x scripts/build_android.sh scripts/fetch_android_qemu.sh
+          ANDROID_NDK_HOME="${ANDROID_HOME}/ndk/28.2.13676358" \
+            scripts/build_android.sh --abi arm64-v8a --release
+          ls -lh dist/wizard-android-arm64-v8a.apk
+
+      - name: Upload Android APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-wizard-android-arm64-v8a
+          path: dist/wizard-android-arm64-v8a.apk
+          if-no-files-found: error
+          retention-days: 14
+
   release:
     name: Publish GitHub Release
-    needs: [build]
+    needs: [build, build-android]
     if: always()
     runs-on: ubuntu-latest
     permissions:
@@ -317,6 +374,7 @@ jobs:
             "wizard-windows-x86_64.zip|Windows (x86_64)"
             "wizard-macos-aarch64.tar.gz|macOS (Apple Silicon / aarch64)"
             "wizard-macos-x86_64.tar.gz|macOS (Intel / x86_64)"
+            "wizard-android-arm64-v8a.apk|Android (arm64-v8a, Jetpack Compose + on-device QEMU)"
           )
 
           included_lines=()
@@ -379,6 +437,12 @@ jobs:
             echo "   \`\`\`"
             echo "3. Run \`./wizard\` (Linux/macOS) or \`wizard.exe\` (Windows) and click **Boot**."
             echo "4. See \`README.md\` inside the archive (or in the repository) for full usage instructions."
+            echo ""
+            echo "### Android App (\`wizard-android-arm64-v8a.apk\`)"
+            echo "Native hardware-accelerated Jetpack Compose + Material 3 app backed by the Rust JNI bridge (\`libwizard_jni.so\`) and bundled on-device ARM64 Ranchu QEMU (\`libqemu_exec.so\`)."
+            echo "- Requires Android 9+ (API 28) on \`arm64-v8a\`."
+            echo "- Import Samsung Odin \`.tar\`, \`.tar.md5\`, or \`.zip\` firmware archives via Android's document picker (SAF), inspect partitions, transplant in pure Rust, and boot directly on-device."
+            echo "- See \`docs/ANDROID.md\` for build and runtime details."
             echo ""
             echo "### Verify Checksums"
             echo "\`\`\`sh"
