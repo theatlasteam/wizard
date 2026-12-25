@@ -9,3 +9,6 @@ wizard-fw = { path = "../wizard-fw" }
 flate2.workspace = true
 serde.workspace = true
 thiserror.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

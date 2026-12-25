@@ -146,14 +146,16 @@ pub fn view(s: &State, k: &Kit) -> El {
         .child(log_rows);
 
     // Sleek 34px bottom console status bar for clean studio framing.
-    let transport = if s.is_showing_android() {
-        let api = s.displayed_rom().map(|r| r.api_level()).unwrap_or(19);
-        if api >= 16 { "Console GPU" } else { "ADB Framebuffer" }
-    } else if s.emu.is_live_qemu() {
-        "VirtIO-GPU"
-    } else {
-        "Idle"
-    };
+    let transport = s.live_transport.map(|t| t.label()).unwrap_or_else(|| {
+        if s.is_showing_android() {
+            let api = s.displayed_rom().map(|r| r.api_level()).unwrap_or(19);
+            if api >= 16 { "Console GPU" } else { "ADB Framebuffer" }
+        } else if s.emu.is_live_qemu() {
+            "VirtIO-GPU"
+        } else {
+            "Idle"
+        }
+    });
     let serial = s.android_serial.as_deref().unwrap_or("—");
     let right_meta = if let Some(rom) = s.displayed_rom() {
         format!(

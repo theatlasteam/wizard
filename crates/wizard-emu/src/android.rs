@@ -36,7 +36,7 @@ const CONSOLE_CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 const ATOMIC_TAP_DURATION: Duration = Duration::from_millis(25);
 const FPS_WINDOW: Duration = Duration::from_secs(1);
 
-/// Active framebuffer transport used by [`AndroidTouchWizVm`].
+/// Active framebuffer transport used by [`AndroidTouchWizVm`] and on-device Ranchu VMs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[repr(u8)]
 pub enum FrameTransport {
@@ -44,6 +44,8 @@ pub enum FrameTransport {
     GrpcRgba = 1,
     ConsolePng = 2,
     AdbFramebuffer = 3,
+    SharedMemoryRgba = 4,
+    QmpScreendump = 5,
 }
 
 impl FrameTransport {
@@ -54,6 +56,8 @@ impl FrameTransport {
             FrameTransport::GrpcRgba => "gRPC RGBA8 Stream",
             FrameTransport::ConsolePng => "Console GPU Stream",
             FrameTransport::AdbFramebuffer => "ADB Framebuffer",
+            FrameTransport::SharedMemoryRgba => "Host GPU SHM Stream",
+            FrameTransport::QmpScreendump => "Goldfish FB (QMP)",
         }
     }
 
@@ -62,6 +66,8 @@ impl FrameTransport {
             1 => FrameTransport::GrpcRgba,
             2 => FrameTransport::ConsolePng,
             3 => FrameTransport::AdbFramebuffer,
+            4 => FrameTransport::SharedMemoryRgba,
+            5 => FrameTransport::QmpScreendump,
             _ => FrameTransport::Connecting,
         }
     }
@@ -224,6 +230,7 @@ fn detect_android_emulator_in(
 
 /// Probes bundled `<exe_dir>/runtime/` roots first, then `ANDROID_SDK_ROOT`/`ANDROID_HOME`
 /// and standard OS SDK locations for `qemu-system-armel-headless(.exe)`.
+#[cfg(not(target_os = "android"))]
 pub fn detect_android_emulator() -> Option<AndroidEmulatorPaths> {
     let mut sdk_candidates = bundled_runtime_roots();
     for root in system_android_sdk_roots() {
@@ -233,6 +240,20 @@ pub fn detect_android_emulator() -> Option<AndroidEmulatorPaths> {
     }
     let adb_bin = find_adb_binary();
     detect_android_emulator_in(&sdk_candidates, adb_bin)
+}
+
+/// Delegates on-device runtime discovery to [`crate::ranchu_vm::detect_on_device_qemu`].
+#[cfg(target_os = "android")]
+pub fn detect_android_emulator() -> Option<AndroidEmulatorPaths> {
+    let paths = crate::ranchu_vm::detect_on_device_qemu()?;
+    let ld_library_path = paths.lib_dir.to_string_lossy().into_owned();
+    Some(AndroidEmulatorPaths {
+        sdk_root: paths.lib_dir,
+        emulator_bin: paths.qemu_bin,
+        ld_library_path,
+        avd_home: default_android_cache_root().join("avd"),
+        adb_bin: find_adb_binary(),
+    })
 }
 
 /// Full specification for booting a transplanted Android TouchWiz ROM (API 10 GB through API 21 LP).
@@ -2446,6 +2467,17 @@ fn infer_touchwiz_version(android_version: &str) -> Option<&'static str> {
 }
 
 fn default_android_cache_root() -> PathBuf {
+    #[cfg(target_os = "android")]
+    {
+        // App-private files directory; writable without runtime permissions and survives app
+        // updates. Mirrors `wizard_app::platform::app_data_root`.
+        let root = std::env::var_os("WIZARD_DATA_DIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/data/user/0/dev.theatlasteam.wizard/files"));
+        let _ = fs::create_dir_all(&root);
+        return root;
+    }
     #[cfg(target_os = "windows")]
     {
         if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
@@ -2955,9 +2987,20 @@ mod tests {
         assert_eq!(FrameTransport::from_u8(1), FrameTransport::GrpcRgba);
         assert_eq!(FrameTransport::from_u8(2), FrameTransport::ConsolePng);
         assert_eq!(FrameTransport::from_u8(3), FrameTransport::AdbFramebuffer);
+        assert_eq!(
+            FrameTransport::from_u8(4),
+            FrameTransport::SharedMemoryRgba
+        );
+        assert_eq!(FrameTransport::from_u8(5), FrameTransport::QmpScreendump);
+        assert_eq!(FrameTransport::from_u8(99), FrameTransport::Connecting);
         assert_eq!(FrameTransport::GrpcRgba.label(), "gRPC RGBA8 Stream");
         assert_eq!(FrameTransport::ConsolePng.label(), "Console GPU Stream");
         assert_eq!(FrameTransport::AdbFramebuffer.label(), "ADB Framebuffer");
+        assert_eq!(
+            FrameTransport::SharedMemoryRgba.label(),
+            "Host GPU SHM Stream"
+        );
+        assert_eq!(FrameTransport::QmpScreendump.label(), "Goldfish FB (QMP)");
     }
 
     #[test]

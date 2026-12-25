@@ -516,6 +516,8 @@ fn inspector_panel(s: &State, k: &Kit, preset: &DevicePreset) -> El {
                 Some(wizard_emu::FrameTransport::GrpcRgba) => "gRPC RGBA8 Stream",
                 Some(wizard_emu::FrameTransport::ConsolePng) => "Console GPU Stream",
                 Some(wizard_emu::FrameTransport::AdbFramebuffer) => "ADB Framebuffer",
+                Some(wizard_emu::FrameTransport::SharedMemoryRgba) => "Host GPU SHM Stream",
+                Some(wizard_emu::FrameTransport::QmpScreendump) => "Goldfish FB (QMP)",
                 Some(wizard_emu::FrameTransport::Connecting) | None => {
                     if api_level >= 16 {
                         "gRPC RGBA8 Stream"

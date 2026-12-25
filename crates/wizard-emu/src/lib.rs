@@ -9,6 +9,8 @@ pub mod live;
 pub mod presets;
 pub mod qemu;
 pub mod qmp;
+#[cfg(unix)]
+pub mod ranchu_vm;
 pub mod vnc;
 
 pub use adb_fb::{
@@ -38,6 +40,8 @@ pub use qemu::{
     QemuCapabilities, QemuCommandSpec, build_command, build_command_with_display, detect_qemu,
 };
 pub use qmp::QmpClient;
+#[cfg(unix)]
+pub use ranchu_vm::{OnDeviceQemuPaths, RanchuOnDeviceVm, detect_on_device_qemu};
 pub use vnc::VncClient;
 
 /// Returns the crate version string.

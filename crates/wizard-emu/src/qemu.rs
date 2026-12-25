@@ -13,6 +13,8 @@ use crate::android::{AndroidRomSpec, AndroidTouchWizConfig, AndroidTouchWizVm, F
 use crate::framebuffer::{DisplayMode, Framebuffer};
 use crate::live::{LiveQemuConfig, LiveQemuVm};
 use crate::presets::{Arch, DevicePreset, find_preset};
+#[cfg(unix)]
+use crate::ranchu_vm::RanchuOnDeviceVm;
 
 /// Errors produced by the emulator controller.
 #[derive(Debug, Error)]
@@ -486,6 +488,8 @@ pub struct EmuController {
     child: Option<Arc<Mutex<Option<Child>>>>,
     live_vm: Option<Arc<LiveQemuVm>>,
     android_vm: Option<Arc<AndroidTouchWizVm>>,
+    #[cfg(unix)]
+    ranchu_vm: Option<Arc<RanchuOnDeviceVm>>,
     worker: Option<JoinHandle<()>>,
     frame_waker: Option<Arc<dyn Fn() + Send + Sync>>,
 }
@@ -505,16 +509,34 @@ impl EmuController {
             child: None,
             live_vm: None,
             android_vm: None,
+            #[cfg(unix)]
+            ranchu_vm: None,
             worker: None,
             frame_waker: None,
         }
     }
 
+    /// Starts a real multi-version Android TouchWiz VM.
+    ///
+    /// On desktop hosts this launches `qemu-system-armel-headless` with pure-Rust ADB/gRPC
+    /// framebuffer streaming, `logcat` capture, and Emulator Console TCP input. On Android
+    /// devices it delegates to [`Self::start_on_device_touchwiz`].
+    #[cfg(target_os = "android")]
+    pub fn start_android_touchwiz(&mut self, config: AndroidTouchWizConfig) -> Result<(), EmuError> {
+        self.start_on_device_touchwiz(config)
+    }
+
     /// Starts a real multi-version Android TouchWiz VM backed by `qemu-system-armel-headless`,
     /// pure-Rust ADB `framebuffer:` streaming, `logcat` capture, and Emulator Console TCP input.
+    #[cfg(not(target_os = "android"))]
     pub fn start_android_touchwiz(&mut self, config: AndroidTouchWizConfig) -> Result<(), EmuError> {
         if self.status().is_active() {
             return Err(EmuError::AlreadyRunning);
+        }
+
+        #[cfg(unix)]
+        if let Some(vm) = self.ranchu_vm.take() {
+            vm.stop();
         }
 
         if let Some(handle) = self.worker.take() {
@@ -525,29 +547,7 @@ impl EmuController {
         self.stop_flag = Arc::clone(&stop_flag);
 
         let rom_meta = config.rom.clone();
-        let preset = find_preset(&rom_meta.model_code).unwrap_or_else(|| DevicePreset {
-            model: rom_meta.model_code.clone(),
-            name: rom_meta.model_name.clone(),
-            codename: rom_meta.model_code.to_ascii_lowercase(),
-            soc: "ARMv7 Ranchu".to_string(),
-            arch: Arch::Arm32,
-            cpu: "Cortex-A8".to_string(),
-            qemu_cpu: "cortex-a8".to_string(),
-            cores: 1,
-            ram_mb: rom_meta.ram_mb,
-            screen_width: rom_meta.lcd_width,
-            screen_height: rom_meta.lcd_height,
-            touchwiz_version: rom_meta
-                .touchwiz_version
-                .clone()
-                .unwrap_or_else(|| "TouchWiz".to_string()),
-            android_version: rom_meta.android_version.clone(),
-            color_name: "Black".to_string(),
-            accent_hex: "#1c2d42".to_string(),
-            qemu_machine: "ranchu".to_string(),
-            bootloader: "sboot".to_string(),
-            knox_supported: false,
-        });
+        let preset = preset_for_android_rom(&rom_meta);
 
         {
             let mut st = self.lock_state();
@@ -658,10 +658,154 @@ impl EmuController {
         Ok(())
     }
 
+    /// Starts an on-device Android TouchWiz VM backed by bundled `libqemu_exec.so` (`-M ranchu`).
+    ///
+    /// Stops any existing active or attached VM before launching the new instance.
+    #[cfg(unix)]
+    pub fn start_on_device_touchwiz(
+        &mut self,
+        config: AndroidTouchWizConfig,
+    ) -> Result<(), EmuError> {
+        if self.status().is_active()
+            || self.is_live_any()
+            || self.child.is_some()
+            || self.worker.is_some()
+        {
+            self.stop();
+        }
+
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        self.stop_flag = Arc::clone(&stop_flag);
+
+        let rom_meta = config.rom.clone();
+        let preset = preset_for_android_rom(&rom_meta);
+
+        {
+            let mut st = self.lock_state();
+            st.started_at = Instant::now();
+            st.logs.clear();
+            st.status = EmuStatus::Starting;
+            st.display_mode = DisplayMode::TouchWizHome;
+            st.active_preset = Some(preset);
+            st.active_command = None;
+            st.firmware_label = Some(format!(
+                "{} {}",
+                rom_meta.model_code, rom_meta.android_version
+            ));
+            st.push(
+                LogLevel::Info,
+                "wizard",
+                format!(
+                    "Launching on-device Android TouchWiz VM: {} {} (Android {}, {}x{} @ {}dpi)",
+                    rom_meta.model_code,
+                    rom_meta.model_name,
+                    rom_meta.android_version,
+                    rom_meta.lcd_width,
+                    rom_meta.lcd_height,
+                    rom_meta.lcd_density
+                ),
+            );
+        }
+
+        let vm = match RanchuOnDeviceVm::start(config) {
+            Ok(vm) => {
+                if let Some(ref waker) = self.frame_waker {
+                    vm.set_frame_waker(Arc::clone(waker));
+                }
+                Arc::new(vm)
+            }
+            Err(err) => {
+                let mut st = self.lock_state();
+                st.push(LogLevel::Error, "ranchu", err.to_string());
+                st.status = EmuStatus::Error(err.to_string());
+                st.display_mode = DisplayMode::PoweredOff;
+                return Err(err);
+            }
+        };
+
+        let pid = vm.pid();
+        let spec = vm.command_spec().clone();
+        let display_command = spec.display_command.clone();
+        let serial = vm.serial().to_string();
+
+        {
+            let mut st = self.lock_state();
+            st.active_command = Some(spec);
+            st.status = EmuStatus::Running {
+                pid: Some(pid),
+                simulated: false,
+            };
+            st.push(
+                LogLevel::Info,
+                "ranchu",
+                format!("On-device Ranchu VM started (pid {pid}, serial {serial})"),
+            );
+            st.push(LogLevel::Info, "wizard", format!("Command: {display_command}"));
+        }
+
+        let vm_ref = Arc::clone(&vm);
+        let state = Arc::clone(&self.state);
+        let watcher = thread::spawn(move || {
+            let mut log_cursor = 0usize;
+            let mut marked_home = false;
+            let drain_logs = |cursor: &mut usize| {
+                let count_before = vm_ref.log_count();
+                let new_lines = vm_ref.logs_since(*cursor);
+                if !new_lines.is_empty() {
+                    let dropped = count_before.saturating_sub(*cursor) > new_lines.len();
+                    *cursor = if dropped {
+                        count_before
+                    } else {
+                        cursor.saturating_add(new_lines.len())
+                    };
+                    if let Ok(mut st) = state.lock() {
+                        st.logs.extend(new_lines);
+                    }
+                }
+            };
+            loop {
+                drain_logs(&mut log_cursor);
+                if !marked_home && vm_ref.boot_completed() {
+                    marked_home = true;
+                    if let Ok(mut st) = state.lock() {
+                        st.display_mode = DisplayMode::TouchWizHome;
+                    }
+                }
+                if stop_flag.load(Ordering::Acquire) {
+                    drain_logs(&mut log_cursor);
+                    break;
+                }
+                if !vm_ref.is_running() {
+                    drain_logs(&mut log_cursor);
+                    if let Ok(mut st) = state.lock() {
+                        st.push(LogLevel::Info, "ranchu", "On-device Android TouchWiz VM exited");
+                        st.status = EmuStatus::Stopped;
+                        st.display_mode = DisplayMode::PoweredOff;
+                    }
+                    break;
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+        });
+
+        self.ranchu_vm = Some(vm);
+        self.worker = Some(watcher);
+        Ok(())
+    }
+
     /// Starts a real live QEMU VM with VNC framebuffer streaming, QMP control, and serial logs.
     pub fn start_live_qemu(&mut self, config: LiveQemuConfig) -> Result<(), EmuError> {
         if self.status().is_active() {
             return Err(EmuError::AlreadyRunning);
+        }
+
+        #[cfg(unix)]
+        if let Some(vm) = self.ranchu_vm.take() {
+            vm.stop();
         }
 
         if let Some(handle) = self.worker.take() {
@@ -780,6 +924,11 @@ impl EmuController {
 
         if self.status().is_active() {
             return Err(EmuError::AlreadyRunning);
+        }
+
+        #[cfg(unix)]
+        if let Some(vm) = self.ranchu_vm.take() {
+            vm.stop();
         }
 
         // Reap any finished worker handle from a previous run.
@@ -1040,6 +1189,11 @@ impl EmuController {
             vm.stop();
         }
 
+        #[cfg(unix)]
+        if let Some(vm) = self.ranchu_vm.take() {
+            vm.stop();
+        }
+
         if let Some(vm) = self.live_vm.take() {
             vm.stop();
         }
@@ -1071,34 +1225,67 @@ impl EmuController {
 
     /// Returns true if this controller is currently backed by a live Android TouchWiz VM.
     pub fn is_android_touchwiz(&self) -> bool {
-        self.android_vm.is_some()
+        if self.android_vm.is_some() {
+            return true;
+        }
+        #[cfg(unix)]
+        if self.ranchu_vm.is_some() {
+            return true;
+        }
+        false
     }
 
     /// Returns true if either a live QEMU VM or a live Android TouchWiz VM is attached.
     pub fn is_live_any(&self) -> bool {
-        self.live_vm.is_some() || self.android_vm.is_some()
+        self.live_vm.is_some() || self.is_android_touchwiz()
     }
 
     /// Returns true if the attached Android TouchWiz VM has completed boot (`sys.boot_completed=1`).
     pub fn android_boot_completed(&self) -> bool {
-        self.android_vm
-            .as_ref()
-            .is_some_and(|vm| vm.boot_completed())
+        if let Some(vm) = &self.android_vm {
+            return vm.boot_completed();
+        }
+        #[cfg(unix)]
+        if let Some(vm) = &self.ranchu_vm {
+            return vm.boot_completed();
+        }
+        false
     }
 
     /// Returns the human-readable boot stage for the attached Android TouchWiz VM, if any.
     pub fn android_boot_stage(&self) -> Option<String> {
-        self.android_vm.as_ref().map(|vm| vm.boot_stage())
+        if let Some(vm) = &self.android_vm {
+            return Some(vm.boot_stage());
+        }
+        #[cfg(unix)]
+        if let Some(vm) = &self.ranchu_vm {
+            return Some(vm.boot_stage());
+        }
+        None
     }
 
     /// Returns the ADB serial (e.g., `"emulator-5554"`) for the attached Android TouchWiz VM.
     pub fn android_serial(&self) -> Option<String> {
-        self.android_vm.as_ref().map(|vm| vm.serial().to_string())
+        if let Some(vm) = &self.android_vm {
+            return Some(vm.serial().to_string());
+        }
+        #[cfg(unix)]
+        if let Some(vm) = &self.ranchu_vm {
+            return Some(vm.serial().to_string());
+        }
+        None
     }
 
     /// Returns the active [`AndroidRomSpec`] if an Android TouchWiz VM is attached.
     pub fn active_android_rom(&self) -> Option<AndroidRomSpec> {
-        self.android_vm.as_ref().map(|vm| vm.rom_spec().clone())
+        if let Some(vm) = &self.android_vm {
+            return Some(vm.rom_spec().clone());
+        }
+        #[cfg(unix)]
+        if let Some(vm) = &self.ranchu_vm {
+            return Some(vm.rom_spec().clone());
+        }
+        None
     }
 
     /// Registers a wakeup callback invoked immediately whenever a live framebuffer arrives.
@@ -1106,29 +1293,56 @@ impl EmuController {
         if let Some(vm) = &self.android_vm {
             vm.set_frame_waker(Arc::clone(&waker));
         }
+        #[cfg(unix)]
+        if let Some(vm) = &self.ranchu_vm {
+            vm.set_frame_waker(Arc::clone(&waker));
+        }
         self.frame_waker = Some(waker);
     }
 
     /// Returns the live measured FPS over the trailing 1-second window, if an Android VM is running.
     pub fn live_fps(&self) -> Option<f32> {
-        self.android_vm.as_ref().map(|vm| vm.live_fps())
+        if let Some(vm) = &self.android_vm {
+            return Some(vm.live_fps());
+        }
+        #[cfg(unix)]
+        if let Some(vm) = &self.ranchu_vm {
+            return Some(vm.live_fps());
+        }
+        None
     }
 
     /// Returns the active framebuffer transport for the attached Android TouchWiz VM, if any.
     pub fn android_frame_transport(&self) -> Option<FrameTransport> {
-        self.android_vm.as_ref().map(|vm| vm.frame_transport())
+        if let Some(vm) = &self.android_vm {
+            return Some(vm.frame_transport());
+        }
+        #[cfg(unix)]
+        if let Some(vm) = &self.ranchu_vm {
+            return Some(vm.frame_transport());
+        }
+        None
     }
 
     /// Returns the effective `-gpu <mode>` used by the attached Android TouchWiz VM, if any.
     pub fn android_gpu_mode(&self) -> Option<String> {
-        self.android_vm
-            .as_ref()
-            .map(|vm| vm.gpu_mode().to_string())
+        if let Some(vm) = &self.android_vm {
+            return Some(vm.gpu_mode().to_string());
+        }
+        #[cfg(unix)]
+        if let Some(vm) = &self.ranchu_vm {
+            return Some(vm.gpu_mode().to_string());
+        }
+        None
     }
 
     /// Returns the live `(frame_count, framebuffer)` snapshot if a live VM is running.
     pub fn live_framebuffer(&self) -> Option<(u64, Framebuffer)> {
         if let Some(vm) = &self.android_vm {
+            return Some(vm.framebuffer());
+        }
+        #[cfg(unix)]
+        if let Some(vm) = &self.ranchu_vm {
             return Some(vm.framebuffer());
         }
         self.live_vm.as_ref().map(|vm| vm.framebuffer())
@@ -1137,6 +1351,10 @@ impl EmuController {
     /// Returns a zero-copy `(frame_count, width, height, Arc<[u8]>)` snapshot if a live VM is running.
     pub fn live_framebuffer_shared(&self) -> Option<(u64, u32, u32, Arc<[u8]>)> {
         if let Some(vm) = &self.android_vm {
+            return Some(vm.live_framebuffer_shared());
+        }
+        #[cfg(unix)]
+        if let Some(vm) = &self.ranchu_vm {
             return Some(vm.live_framebuffer_shared());
         }
         self.live_vm.as_ref().map(|vm| {
@@ -1150,6 +1368,10 @@ impl EmuController {
         if let Some(vm) = &self.android_vm {
             return vm.send_touch_normalized(nx, ny, pressed);
         }
+        #[cfg(unix)]
+        if let Some(vm) = &self.ranchu_vm {
+            return vm.send_touch_normalized(nx, ny, pressed);
+        }
         let vm = self
             .live_vm
             .as_ref()
@@ -1161,6 +1383,10 @@ impl EmuController {
     /// Enqueues an atomic X11 keysym tap (`DOWN` -> `25ms` -> `UP`) on the live VM.
     pub fn tap_key(&self, keysym: u32) -> Result<(), EmuError> {
         if let Some(vm) = &self.android_vm {
+            return vm.tap_key(keysym);
+        }
+        #[cfg(unix)]
+        if let Some(vm) = &self.ranchu_vm {
             return vm.tap_key(keysym);
         }
         let vm = self
@@ -1177,6 +1403,10 @@ impl EmuController {
         if let Some(vm) = &self.android_vm {
             return vm.send_key(keysym, down);
         }
+        #[cfg(unix)]
+        if let Some(vm) = &self.ranchu_vm {
+            return vm.send_key(keysym, down);
+        }
         let vm = self
             .live_vm
             .as_ref()
@@ -1187,29 +1417,44 @@ impl EmuController {
 
     /// Simulates an incoming GSM voice call on the live Android TouchWiz VM.
     pub fn send_incoming_call(&self, number: &str) -> Result<(), EmuError> {
-        let vm = self
-            .android_vm
-            .as_ref()
-            .ok_or_else(|| EmuError::AndroidError("no live Android TouchWiz VM running".into()))?;
-        vm.send_incoming_call(number)
+        if let Some(vm) = &self.android_vm {
+            return vm.send_incoming_call(number);
+        }
+        #[cfg(unix)]
+        if self.ranchu_vm.is_some() {
+            return Err(EmuError::AndroidError(
+                "telephony console is unavailable on on-device Ranchu VM".into(),
+            ));
+        }
+        Err(EmuError::AndroidError("no live Android TouchWiz VM running".into()))
     }
 
     /// Cancels or hangs up an active GSM voice call on the live Android TouchWiz VM.
     pub fn cancel_call(&self, number: &str) -> Result<(), EmuError> {
-        let vm = self
-            .android_vm
-            .as_ref()
-            .ok_or_else(|| EmuError::AndroidError("no live Android TouchWiz VM running".into()))?;
-        vm.cancel_call(number)
+        if let Some(vm) = &self.android_vm {
+            return vm.cancel_call(number);
+        }
+        #[cfg(unix)]
+        if self.ranchu_vm.is_some() {
+            return Err(EmuError::AndroidError(
+                "telephony console is unavailable on on-device Ranchu VM".into(),
+            ));
+        }
+        Err(EmuError::AndroidError("no live Android TouchWiz VM running".into()))
     }
 
     /// Simulates an incoming SMS message on the live Android TouchWiz VM.
     pub fn send_sms(&self, sender: &str, message: &str) -> Result<(), EmuError> {
-        let vm = self
-            .android_vm
-            .as_ref()
-            .ok_or_else(|| EmuError::AndroidError("no live Android TouchWiz VM running".into()))?;
-        vm.send_sms(sender, message)
+        if let Some(vm) = &self.android_vm {
+            return vm.send_sms(sender, message);
+        }
+        #[cfg(unix)]
+        if self.ranchu_vm.is_some() {
+            return Err(EmuError::AndroidError(
+                "telephony console is unavailable on on-device Ranchu VM".into(),
+            ));
+        }
+        Err(EmuError::AndroidError("no live Android TouchWiz VM running".into()))
     }
 
     /// Queries the live VM runstate via QMP, if a live QEMU VM is running.
@@ -1296,6 +1541,21 @@ impl EmuController {
                 st.firmware_label.as_deref(),
             ));
         }
+        #[cfg(unix)]
+        if let Some(vm) = &self.ranchu_vm {
+            let (frame_count, fb) = vm.framebuffer();
+            if frame_count > 0 {
+                return Some(fb);
+            }
+            let st = self.lock_state();
+            let preset = st.active_preset.as_ref()?;
+            return Some(DisplayMode::TouchWizHome.render_with_meta(
+                preset,
+                width,
+                height,
+                st.firmware_label.as_deref(),
+            ));
+        }
         if let Some(vm) = &self.live_vm {
             return Some(vm.framebuffer().1);
         }
@@ -1320,6 +1580,32 @@ impl Drop for EmuController {
     fn drop(&mut self) {
         self.stop();
     }
+}
+
+fn preset_for_android_rom(rom_meta: &AndroidRomSpec) -> DevicePreset {
+    find_preset(&rom_meta.model_code).unwrap_or_else(|| DevicePreset {
+        model: rom_meta.model_code.clone(),
+        name: rom_meta.model_name.clone(),
+        codename: rom_meta.model_code.to_ascii_lowercase(),
+        soc: "ARMv7 Ranchu".to_string(),
+        arch: Arch::Arm32,
+        cpu: "Cortex-A8".to_string(),
+        qemu_cpu: "cortex-a8".to_string(),
+        cores: 1,
+        ram_mb: rom_meta.ram_mb,
+        screen_width: rom_meta.lcd_width,
+        screen_height: rom_meta.lcd_height,
+        touchwiz_version: rom_meta
+            .touchwiz_version
+            .clone()
+            .unwrap_or_else(|| "TouchWiz".to_string()),
+        android_version: rom_meta.android_version.clone(),
+        color_name: "Black".to_string(),
+        accent_hex: "#1c2d42".to_string(),
+        qemu_machine: "ranchu".to_string(),
+        bootloader: "sboot".to_string(),
+        knox_supported: false,
+    })
 }
 
 type BootStep = (LogLevel, &'static str, String, Option<DisplayMode>);
