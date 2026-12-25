@@ -4,6 +4,7 @@ members = [
     "crates/wizard-fw",
     "crates/wizard-emu",
     "crates/wizard-app",
+    "crates/wizard-android-jni",
 ]
 
 [workspace.package]
