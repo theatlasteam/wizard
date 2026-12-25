@@ -299,6 +299,15 @@ pub fn patch_build_prop(original: &str, lcd_density: u32, use_software_egl: bool
 }
 
 pub(crate) fn default_wizard_cache_root() -> PathBuf {
+    #[cfg(target_os = "android")]
+    {
+        let root = std::env::var_os("WIZARD_DATA_DIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/data/user/0/dev.theatlasteam.wizard/files"));
+        let _ = fs::create_dir_all(&root);
+        return root;
+    }
     #[cfg(target_os = "windows")]
     {
         if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {

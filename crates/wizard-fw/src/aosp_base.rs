@@ -4,6 +4,7 @@
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
+#[cfg(not(target_os = "android"))]
 use std::process::Command;
 
 use zip::ZipArchive;
@@ -217,6 +218,27 @@ impl Drop for TempFileGuard {
     }
 }
 
+#[cfg(target_os = "android")]
+fn download_with_curl(url: &str, dest_path: &Path) -> Result<(), FirmwareError> {
+    // Android app sandboxes cannot exec a system `curl`; use the in-process HTTPS client.
+    let response = ureq::get(url)
+        .timeout(std::time::Duration::from_secs(900))
+        .call()
+        .map_err(|e| FirmwareError::Transplant(format!("download failed for {url}: {e}")))?;
+    let mut reader = response.into_reader();
+    let mut out = File::create(dest_path)?;
+    let bytes = io::copy(&mut reader, &mut out)
+        .map_err(|e| FirmwareError::Transplant(format!("failed writing download: {e}")))?;
+    out.sync_all()?;
+    if bytes == 0 {
+        return Err(FirmwareError::Transplant(format!(
+            "download from {url} was empty"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "android"))]
 fn download_with_curl(url: &str, dest_path: &Path) -> Result<(), FirmwareError> {
     let mut cmd = Command::new("curl");
     cmd.args(["-fSL", "--retry", "2", "--connect-timeout", "20", "-o"])

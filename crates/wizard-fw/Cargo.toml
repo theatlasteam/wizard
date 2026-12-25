@@ -13,3 +13,7 @@ serde_json.workspace = true
 thiserror.workspace = true
 ext4-view.workspace = true
 fatfs.workspace = true
+
+# Android apps have no usable `curl` binary; download AOSP bases in-process with rustls.
+[target.'cfg(target_os = "android")'.dependencies]
+ureq = { version = "2.12", default-features = false, features = ["tls"] }
