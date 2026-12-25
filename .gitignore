@@ -2,5 +2,12 @@
 crates/wizard-guest/target
 /testdata
 /shots
+/build
+/dist
+/android/.gradle
+/android/.kotlin
+/android/build
+/android/app/build
+/android/local.properties
 **/*.rs.bk
 .DS_Store

@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="wizard_obsidian">#0D0E12</color>
+
+    <style name="Theme.WIZard" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/wizard_obsidian</item>
+        <item name="android:statusBarColor">@color/wizard_obsidian</item>
+        <item name="android:navigationBarColor">@color/wizard_obsidian</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightNavigationBar">false</item>
+    </style>
+</resources>
